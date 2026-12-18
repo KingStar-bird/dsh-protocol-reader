@@ -1,0 +1,15 @@
+{
+  "meta": {
+    "title": "Protocol reader",
+    "description": "Read PDF and DOCX specifications in the right sidebar with bilingual alignment, highlights, comments and AI explanations, plus a page-anchored knowledge base for the agent.",
+    "detail": "docs/DETAIL.md"
+  },
+  "tab": {
+    "untitled": "Untitled protocol"
+  },
+  "status": {
+    "connecting": "Connecting to the Host…",
+    "connected": "Host connected",
+    "failed": "Host connection failed"
+  }
+}

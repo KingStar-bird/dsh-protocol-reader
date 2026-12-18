@@ -1,0 +1,4 @@
+- insert:
+    - id: protocol-reader
+      name: '@local/dsh-protocol-reader'
+      config: {}

@@ -1,0 +1,148 @@
+Queue Pair	队列对
+Send Queue	发送队列
+Receive Queue	接收队列
+Shared Receive Queue	共享接收队列
+Completion Queue	完成队列
+Work Request	工作请求
+Work Queue Element	工作队列元素
+Completion Queue Entry	完成队列条目
+Memory Region	内存区域
+Memory Window	内存窗口
+Protection Domain	保护域
+Address Handle	地址句柄
+Address Vector	地址向量
+End-to-End Context	端到端上下文
+Channel Adapter	通道适配器
+Host Channel Adapter	主机通道适配器
+Target Channel Adapter	目标通道适配器
+Port	端口
+Virtual Port	虚拟端口
+Switch	交换机
+Router	路由器
+Subnet	子网
+Subnet Manager	子网管理器
+Subnet Management Agent	子网管理代理
+General Services Agent	通用服务代理
+Communication Manager	通信管理器
+Local Identifier	本地标识符
+Global Identifier	全局标识符
+Global Unique Identifier	全局唯一标识符
+Queue Pair Number	队列对号
+Partition Key	分区键
+Queue Key	队列键
+Management Key	管理键
+Baseboard Management Key	基板管理键
+Service Level	服务级别
+Virtual Lane	虚拟通道
+Maximum Transfer Unit	最大传输单元
+Packet Sequence Number	包序列号
+Message Sequence Number	消息序列号
+LID Mask Control	LID 掩码控制
+Local Route Header	本地路由头
+Global Route Header	全局路由头
+Base Transport Header	基本传输头
+Extended Transport Header	扩展传输头
+Reliable Datagram Extended Transport Header	可靠数据报扩展传输头
+Datagram Extended Transport Header	数据报扩展传输头
+Ack Extended Transport Header	确认扩展传输头
+RDMA Extended Transport Header	RDMA 扩展传输头
+Immediate Data	立即数据
+Invariant CRC	不变循环冗余校验
+Variant CRC	可变循环冗余校验
+Reliable Connection	可靠连接
+Unreliable Connection	不可靠连接
+Unreliable Datagram	不可靠数据报
+Reliable Datagram	可靠数据报
+Extended Reliable Connected	扩展可靠连接
+Send	发送
+RDMA Write	RDMA 写
+RDMA Read	RDMA 读
+RDMA Atomic	RDMA 原子操作
+Compare and Swap	比较并交换
+Fetch and Add	取回并相加
+Remote Key	远程键
+Local Key	本地键
+Access Flags	访问标志
+Memory Registration	内存注册
+Credit	信用
+Flow Control	流控
+Virtual Lane Arbitration	虚拟通道仲裁
+Service Level to Virtual Lane Mapping	服务级别到虚拟通道映射
+Quality of Service	服务质量
+Congestion Control	拥塞控制
+Forward Explicit Congestion Notification	前向显式拥塞通知
+Backward Explicit Congestion Notification	后向显式拥塞通知
+Explicit Congestion Notification	显式拥塞通知
+Injection Rate Control	注入速率控制
+Scheduler	调度器
+VL Arbitration Table	虚拟通道仲裁表
+Management Datagram	管理数据报
+Subnet Management Packet	子网管理包
+General Management Packet	通用管理包
+Subnet Management Interface	子网管理接口
+General Service Interface	通用服务接口
+Attribute	属性
+Attribute Modifier	属性修饰符
+Trap	陷阱
+Notice	通知
+Report	报告
+Get	获取
+Set	设置
+Subnet Administration	子网管理
+Path Record	路径记录
+Service Record	服务记录
+MCMember Record	组播成员记录
+Inform Information	通知信息
+Node Description	节点描述
+Port Information	端口信息
+Switch Information	交换机信息
+Acknowledgement	确认
+Negative Acknowledgement	否定确认
+Receiver Not Ready	接收方未就绪
+Timeout	超时
+Retry	重试
+Transport Retry	传输重试
+Automatic Path Migration	自动路径迁移
+Alternate Path	备用路径
+Path Migration	路径迁移
+Packet	包
+Message	消息
+Transaction	事务
+Requester	请求方
+Responder	响应方
+Operation Code	操作码
+Partition	分区
+Multicast	组播
+Multicast Group	组播组
+Link Layer	链路层
+Network Layer	网络层
+Transport Layer	传输层
+Physical Layer	物理层
+Upper Layer Protocol	上层协议
+Link Width	链路宽度
+Symbol	符号
+Lane	通道
+Framing	成帧
+Deskew	去偏斜
+Forward Error Correction	前向纠错
+Bit Error Rate	误码率
+SerDes	串并转换器
+Equalization	均衡
+Eye Diagram	眼图
+Backplane	背板
+Active Cable	有源线缆
+RDMA over Converged Ethernet	融合以太网 RDMA
+IP Routable RoCE	可路由 RoCE
+Internet Wide Area RDMA Protocol	互联网广域 RDMA 协议
+Virtualization	虚拟化
+Virtual Machine	虚拟机
+Virtual Function	虚拟功能
+Single Root I/O Virtualization	单根 I/O 虚拟化
+Zero Copy	零拷贝
+Kernel Bypass	内核旁路
+Direct Memory Access	直接内存访问
+Doorbell	门铃
+Completion	完成
+Asynchronous Error	异步错误
+Reliable	可靠
+Unreliable	不可靠

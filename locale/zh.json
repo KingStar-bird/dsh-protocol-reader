@@ -1,0 +1,15 @@
+{
+  "meta": {
+    "title": "协议阅读器",
+    "description": "在右侧栏精读 PDF/DOCX 标准协议：双语对照、高亮标注与评论、选中即问 AI 解释，并为 Agent 建立带页码锚点的知识库。",
+    "detail": "docs/DETAIL.md"
+  },
+  "tab": {
+    "untitled": "未命名协议"
+  },
+  "status": {
+    "connecting": "正在连接 Host…",
+    "connected": "Host 已连接",
+    "failed": "Host 连接失败"
+  }
+}

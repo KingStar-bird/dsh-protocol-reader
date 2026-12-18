@@ -1,0 +1,43 @@
+{
+  "name": "@local/dsh-protocol-reader",
+  "version": "0.9.0",
+  "private": true,
+  "description": "Protocol document reader: bilingual reading, annotations and AI explanations for PDF/DOCX specifications in the right sidebar.",
+  "type": "module",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./py/*": "./py/*"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "client.pdfjs.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "docs",
+    "icon.svg",
+    "py",
+    "samples",
+    "assets"
+  ],
+  "dsh": {
+    "bundle": { "patch": "./cordis.patch.yml" },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": ["@deepseek-ai/dsh-client-ui-sidebar-right"]
+    }
+  },
+  "scripts": {
+    "build": "node build.mjs",
+    "test": "node tests/run.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "0.25.10",
+    "pdfjs-dist": "5.4.149"
+  },
+  "license": "UNLICENSED"
+}

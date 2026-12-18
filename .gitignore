@@ -1,0 +1,22 @@
+# dependencies / build output
+node_modules/
+*.log
+.tmp-research/
+.ptc-repl-*.js
+
+# generated document caches, knowledge bases and translation memories
+samples/.cache/
+samples/.kb/
+samples/.protocol-reader/
+**/.protocol-reader/
+**/.cache/
+**/__pycache__/
+*.pyc
+*.pyo
+
+# OS / editor clutter
+.DS_Store
+Thumbs.db
+desktop.ini
+.idea/
+.vscode/

@@ -362,7 +362,13 @@ export function buildBlocks(words, options = {}) {
 
   const blocks = groups.map(makeBlock)
   markHeadings(blocks, options.bodySize)
-  return { blocks: blocks, keptWords: bodyLines.flatMap(line => line.words) }
+  // Renumber the surviving words: the word layer, selection ranges and
+  // annotations address `model.words` by array index (`data-w`), but the input
+  // words carry their pre-filter rank and are reordered by line grouping, so
+  // furniture removal made every later index off by the number of dropped words.
+  const keptWords = bodyLines.flatMap(line => line.words)
+  for (let index = 0; index < keptWords.length; index += 1) keptWords[index].i = index
+  return { blocks: blocks, keptWords: keptWords }
 }
 
 /**

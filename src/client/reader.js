@@ -255,6 +255,18 @@ import { addressOfPath, adjacentSectionRow, anchorScrollTop, buildOutlineTree, c
       const blocksByPage = useBlocksByPage(source, transFrom, transTo, bilingual && ready)
       const translation = useTranslations(address, source, blocksByPage, 'zh', transFrom, transTo, bilingual && ready, transRevision)
 
+      /**
+       * Which column the user is driving. The right column may be scrolled on its
+       * own (its `onScroll` aligns the left one). Re-syncing after translations
+       * arrive must not yank a right column the user has taken over; the next
+       * left-column scroll hands ownership back. Programmatic scrolls made by
+       * `syncColumns` are recognized by their timestamp so they do not steal
+       * ownership from the column the user is actually scrolling.
+       */
+      const scrollOwnerRef = React.useRef('left')
+      const leftProgrammaticAt = React.useRef(0)
+      const rightProgrammaticAt = React.useRef(0)
+
       /** Keep the two columns anchored on the same page position. */
       const syncColumns = React.useCallback((source) => {
         if (!bilingual || syncing.current) return
@@ -268,6 +280,7 @@ import { addressOfPath, adjacentSectionRow, anchorScrollTop, buildOutlineTree, c
           const sections = right.querySelectorAll('[data-trans-page]')
           const target = sections[anchor.page - 1]
           if (target !== undefined && target !== null) {
+            rightProgrammaticAt.current = Date.now()
             right.scrollTop = target.offsetTop + anchor.fraction * target.offsetHeight
           }
         } else {
@@ -275,6 +288,7 @@ import { addressOfPath, adjacentSectionRow, anchorScrollTop, buildOutlineTree, c
           if (anchor === undefined) return
           const start = pageOffsets[anchor.page - 1] || 0
           const end = pageOffsets[anchor.page] || start
+          leftProgrammaticAt.current = Date.now()
           left.scrollTop = start + anchor.fraction * Math.max(1, end - start)
         }
       }, [bilingual, leftAnchor, rightAnchor, pageOffsets])
@@ -308,6 +322,7 @@ import { addressOfPath, adjacentSectionRow, anchorScrollTop, buildOutlineTree, c
           anchorDocRef.current = doc.docId
           anchorRef.current = undefined
           appliedWidthRef.current = undefined
+          scrollOwnerRef.current = 'left'
           // A reused scroller keeps the previous document's pixel offset; the
           // restore effect below puts the saved logical anchor of this document
           // (or the top) in place.
@@ -329,6 +344,29 @@ import { addressOfPath, adjacentSectionRow, anchorScrollTop, buildOutlineTree, c
         if (bilingual) syncColumns('left')
       }, [bilingual, sheetWidth, ready, doc.docId, leftAnchor, pageOffsets, syncColumns])
 
+      /**
+       * Keep the translated column aligned when its content changes height.
+       *
+       * Page sheets in the translation column are laid out at natural height until
+       * `blocksByPage` and their translations arrive, then grow to fit the text.
+       * Syncing only on width changes and left-column scrolls meant the right
+       * column stayed at the old offset after that growth and showed the tail of
+       * the previous page's translation. Re-run the left-anchored sync whenever the
+       * right column's inputs change (window load, translation poll, A+/A−).
+       */
+      React.useLayoutEffect(() => {
+        if (!bilingual || !ready) {
+          // Leaving bilingual mode hands the next activation back to the left
+          // column (the right one is unmounted).
+          scrollOwnerRef.current = 'left'
+          return
+        }
+        // The user is reading the right column directly: its content growing is
+        // allowed to move text under their eyes, but do not reset their scroll.
+        if (scrollOwnerRef.current === 'right') return
+        syncColumns('left')
+      }, [bilingual, ready, blocksByPage, translation.translations, textScale, sheetWidth, syncColumns])
+
       /** Jump the reading column to one block and flash its rectangle. */
       const jumpToBlock = React.useCallback(async (page, blockId) => {
         jumpToPage(page)
@@ -348,6 +386,13 @@ import { addressOfPath, adjacentSectionRow, anchorScrollTop, buildOutlineTree, c
       /** Read the current selection into page-anchored text plus a screen anchor. */
       const requestTranslation = React.useCallback((text, force) => {
         if (!text) return
+        // Supersede any in-flight translation first — including when this text is
+        // served from the cache: otherwise the older response would resolve later
+        // and overwrite the cached result shown for the new selection.
+        if (selectionAbort.current !== null) {
+          try { selectionAbort.current.abort() } catch { /* already settled */ }
+          selectionAbort.current = null
+        }
         if (!force) {
           const cached = SELECTION_CACHE.get(text)
           if (cached !== undefined) {
@@ -355,16 +400,13 @@ import { addressOfPath, adjacentSectionRow, anchorScrollTop, buildOutlineTree, c
             return
           }
         }
-        if (selectionAbort.current !== null) {
-          try { selectionAbort.current.abort() } catch { /* already settled */ }
-        }
         const controller = new AbortController()
         selectionAbort.current = controller
         setSelectionResult({ status: 'loading' })
         void (async () => {
           try {
             const reply = await api.postJson('/api/translate/text', { text: text, lang: 'zh', address: address }, controller.signal)
-            if (controller.signal.aborted) return
+            if (controller.signal.aborted || selectionAbort.current !== controller) return
             if (reply.ok) {
               SELECTION_CACHE.set(text, reply.text)
               setSelectionResult({ status: 'ready', text: reply.text, model: reply.model })
@@ -372,7 +414,7 @@ import { addressOfPath, adjacentSectionRow, anchorScrollTop, buildOutlineTree, c
               setSelectionResult({ status: 'error', message: reply.message || '\u7ffb\u8bd1\u5931\u8d25' })
             }
           } catch (error) {
-            if (controller.signal.aborted) return
+            if (controller.signal.aborted || selectionAbort.current !== controller) return
             setSelectionResult({ status: 'error', message: String(error && error.message ? error.message : error) })
           }
         })()
@@ -396,17 +438,25 @@ import { addressOfPath, adjacentSectionRow, anchorScrollTop, buildOutlineTree, c
         const all = node.querySelectorAll('span[data-w]')
         let first
         let last
+        let page
+        let lastOnPage
         for (let index = 0; index < all.length; index += 1) {
           const span = all[index]
           if (!range.intersectsNode(span)) continue
-          if (first === undefined) first = span
+          if (first === undefined) {
+            first = span
+            page = Number(span.getAttribute('data-page'))
+          }
+          // Highlight bands are drawn on one page only: a drag that crosses a page
+          // break is clamped to the words of the page where it started.
+          if (Number(span.getAttribute('data-page')) === page) lastOnPage = span
           last = span
         }
         if (first === undefined || last === undefined) return undefined
         return {
-          page: Number(first.getAttribute('data-page')),
+          page: page,
           fromWord: Number(first.getAttribute('data-w')),
-          toWord: Number(last.getAttribute('data-w')),
+          toWord: Number((lastOnPage || first).getAttribute('data-w')),
         }
       }, [])
 
@@ -459,10 +509,19 @@ import { addressOfPath, adjacentSectionRow, anchorScrollTop, buildOutlineTree, c
         if (text === '') { setSelection(undefined); setHighlight(undefined); return }
         const rect = range.getBoundingClientRect()
         const paneRect = pane.getBoundingClientRect()
+        const firstPage = Number(spans[0].getAttribute('data-page'))
+        // A highlight belongs to one page. When the drag crosses a page break,
+        // `toWord` must come from the last selected word on the FIRST page — not
+        // from the last span overall (which is an index on another page and used
+        // to clamp into a one-word or unrelated range on the first page).
+        let lastOnFirstPage = spans[0]
+        for (const span of spans) {
+          if (Number(span.getAttribute('data-page')) === firstPage) lastOnFirstPage = span
+        }
         const range0 = {
-          page: Number(spans[0].getAttribute('data-page')),
+          page: firstPage,
           fromWord: Number(spans[0].getAttribute('data-w')),
-          toWord: Number(spans[spans.length - 1].getAttribute('data-w')),
+          toWord: Number(lastOnFirstPage.getAttribute('data-w')),
         }
         // The committed selection and the live highlight must agree: the popover
         // is positioned from one and the bands are drawn from the other.
@@ -568,11 +627,17 @@ import { addressOfPath, adjacentSectionRow, anchorScrollTop, buildOutlineTree, c
       /** Save an edited comment. */
       const saveNoteComment = React.useCallback(async (annotation, comment) => {
         try {
-          await api.postJson(annotationRoute, { address: address, action: 'comment', id: annotation.id, comment: comment })
+          const reply = await api.postJson(annotationRoute, { address: address, action: 'comment', id: annotation.id, comment: comment })
+          if (reply === undefined || reply === null || reply.ok === false) {
+            throw new Error((reply && (reply.message || reply.code)) || '批注保存失败')
+          }
           notes.reload()
           setEditingNote(undefined)
         } catch (error) {
+          // Rethrow so the in-page editor keeps the draft open for a retry: closing
+          // it here used to silently discard the typed comment on a failed save.
           report('annotation-comment', error)
+          throw error
         }
       }, [address, notes])
 
@@ -674,9 +739,27 @@ import { addressOfPath, adjacentSectionRow, anchorScrollTop, buildOutlineTree, c
 
       // ------------------------------------------------------------ explanation
       const [explainState, setExplainState] = React.useState({ status: 'idle' })
+      /** Monotonic run id + abort handle: a superseded explanation must not write. */
+      const explainRun = React.useRef(0)
+      const explainAbort = React.useRef(null)
+      React.useEffect(() => () => {
+        explainRun.current += 1
+        if (explainAbort.current !== null) {
+          try { explainAbort.current.abort() } catch { /* already settled */ }
+          explainAbort.current = null
+        }
+      }, [])
 
       const runExplain = React.useCallback(async () => {
         if (selection === undefined || !selection.text) return
+        if (explainAbort.current !== null) {
+          try { explainAbort.current.abort() } catch { /* already settled */ }
+        }
+        const controller = new AbortController()
+        explainAbort.current = controller
+        explainRun.current += 1
+        const runId = explainRun.current
+        const stale = () => controller.signal.aborted || explainRun.current !== runId
         setSideOpen(true)
         setSideView('explain')
         setExplainState({ status: 'loading', streamText: '' })
@@ -692,7 +775,8 @@ import { addressOfPath, adjacentSectionRow, anchorScrollTop, buildOutlineTree, c
               page: selection.page,
               text: selection.text,
               document: doc.fileName,
-            })
+            }, controller.signal)
+            if (stale()) return
             if (reply.ok) setExplainState({ status: 'ready', data: reply.explanation })
             else setExplainState({ status: 'error', message: reply.message || reply.code || '\u89e3\u91ca\u5931\u8d25' })
             return
@@ -703,6 +787,7 @@ import { addressOfPath, adjacentSectionRow, anchorScrollTop, buildOutlineTree, c
             text: selection.text,
             document: doc.fileName,
           }, (event) => {
+            if (stale()) return
             if (event.type === 'delta' && typeof event.text === 'string') {
               setExplainState(previous => ({
                 status: 'loading',
@@ -713,15 +798,19 @@ import { addressOfPath, adjacentSectionRow, anchorScrollTop, buildOutlineTree, c
             } else if (event.type === 'error') {
               failure = event.message || '\u89e3\u91ca\u5931\u8d25'
             }
-          })
+          }, controller.signal)
+          if (stale()) return
           if (failure !== undefined) setExplainState({ status: 'error', message: failure })
           else if (finished !== undefined) setExplainState({ status: 'ready', data: finished })
           else setExplainState({ status: 'error', message: '\u89e3\u91ca\u6d41\u4e2d\u65ad' })
         } catch (error) {
+          if (stale()) return
           report('explain', error)
           setExplainState({ status: 'error', message: String(error && error.message ? error.message : error) })
+        } finally {
+          if (explainAbort.current === controller) explainAbort.current = null
         }
-      }, [selection, address])
+      }, [selection, address, doc.fileName, source])
 
       // Remember the reading position per document.
       //
@@ -811,6 +900,9 @@ import { addressOfPath, adjacentSectionRow, anchorScrollTop, buildOutlineTree, c
       const onScroll = React.useCallback(() => {
         const node = scrollerRef.current
         if (node === null || !ready) return
+        // A scroll caused by `syncColumns('right')` aligning the left column is
+        // not the user taking over the left column.
+        if (Date.now() - leftProgrammaticAt.current > 120) scrollOwnerRef.current = 'left'
         const anchor = scrollAnchor(pageOffsets, node.scrollTop)
         anchorRef.current = anchor
         setCurrentPage(current => (current === anchor.page ? current : anchor.page))
@@ -1282,7 +1374,7 @@ import { addressOfPath, adjacentSectionRow, anchorScrollTop, buildOutlineTree, c
                         placeholder: '\u5199\u4e0b\u8fd9\u6bb5\u7684\u8bc4\u8bba\u2026',
                       }),
                       h('div', { style: { display: 'flex', gap: 4, marginTop: 4 } },
-                        h(Btn, { onClick: () => { void saveNoteComment(annotation, editingNote.draft) } }, '\u4fdd\u5b58'),
+                        h(Btn, { onClick: () => { void saveNoteComment(annotation, editingNote.draft).catch(() => undefined) } }, '\u4fdd\u5b58'),
                         h(Btn, { onClick: () => setEditingNote(undefined) }, '\u53d6\u6d88'),
                       ),
                     )
@@ -1422,7 +1514,12 @@ import { addressOfPath, adjacentSectionRow, anchorScrollTop, buildOutlineTree, c
             bodySize: doc.bodyFontSize || 10.5,
             onJump: jumpToBlock,
             scrollerRef: rightRef,
-            onScroll: () => syncColumns('right'),
+            onScroll: () => {
+              // A scroll caused by `syncColumns('left')` aligning the right column
+              // does not make the right column the one the user is driving.
+              if (Date.now() - rightProgrammaticAt.current > 120) scrollOwnerRef.current = 'right'
+              syncColumns('right')
+            },
           })
           : null
         content = h('div', {

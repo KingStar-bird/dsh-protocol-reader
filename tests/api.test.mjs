@@ -129,9 +129,16 @@ async function testDocuments(suite) {
   const bad = await call('GET', '/api/search', { address: FIXTURE_PDF, q: 'C9-(', regex: 1 })
   suite.ok('invalid regex is reported', bad.json && bad.json.error === 'bad-regex', String(bad.json && bad.json.message).slice(0, 50))
 
-  const docx = await call('GET', '/api/doc', { address: FIXTURE_DOCX })
+  // A DOCX whose cache predates `mtimeMs` is rebuilt once on first open, so the
+  // first request can legitimately answer `building`. Poll briefly instead of
+  // requiring the fixture cache to be warm.
+  let docx = await call('GET', '/api/doc', { address: FIXTURE_DOCX })
+  for (let attempt = 0; attempt < 60 && docx.json && docx.json.status === 'building'; attempt += 1) {
+    await new Promise(resolve => setTimeout(resolve, 200))
+    docx = await call('GET', '/api/doc', { address: FIXTURE_DOCX })
+  }
   const docxPages = docx.json && docx.json.doc ? docx.json.doc.pages : 0
-  suite.ok('DOCX opens', docx.json && docx.json.status === 'ready' && docxPages > 0, `${docxPages} pages`)
+  suite.ok('DOCX opens', docx.json && docx.json.status === 'ready' && docxPages > 0, `${docxPages} pages (${docx.json && docx.json.status})`)
 }
 
 /** Translation and explanation services. */

@@ -202,7 +202,7 @@
         const blob = await response.blob();
         return { url: URL.createObjectURL(blob), bytes: blob.size };
       },
-      async search(query, limit, options = {}) {
+      async search(query, limit, options = {}, signal) {
         return await api.get("/api/search", {
           address,
           q: query,
@@ -210,7 +210,7 @@
           case: options.caseSensitive ? 1 : 0,
           regex: options.regex ? 1 : 0,
           word: options.wholeWord ? 1 : 0
-        }, void 0);
+        }, signal);
       },
       dispose() {
       }
@@ -249,7 +249,7 @@
       async pageImage(page, dpi) {
         return await document2.render(page, dpi);
       },
-      async search(query, limit, options = {}) {
+      async search(query, limit, options = {}, signal) {
         const needle = String(query === void 0 || query === null ? "" : query);
         let pattern = needle;
         if (options.regex !== true) {
@@ -265,7 +265,9 @@
         const hits = [];
         let count = 0;
         for (let page = 1; page <= total; page += 1) {
+          if (signal !== void 0 && signal.aborted) throw Object.assign(new Error("search aborted"), { name: "AbortError" });
           const model = await document2.model(page);
+          if (signal !== void 0 && signal.aborted) throw Object.assign(new Error("search aborted"), { name: "AbortError" });
           const words = Array.isArray(model.words) ? model.words : [];
           const text = words.map((word) => word.t).join(" ");
           if (text === "") continue;
@@ -1504,6 +1506,12 @@
           }
           setState({
             status: "ready",
+            // `docId` and `kind` are part of the document identity: reading-position
+            // memory, model pinning, the page-model cache keys and annotations all
+            // key on them. They were dropped here once, which silently disabled the
+            // per-document scroll restore and pinned no models at all.
+            docId: source.docId,
+            kind: source.kind,
             pages: source.pages,
             pageSizes: source.pageSizes,
             outline: source.outline,
@@ -1637,6 +1645,11 @@
       let cancelled = false;
       let timer;
       let started = false;
+      let failures = 0;
+      const fail = (error) => {
+        const message = String(error && error.message ? error.message : error || "\u7FFB\u8BD1\u8BF7\u6C42\u5931\u8D25");
+        setState((previous) => ({ ...previous, status: { state: "failed", errors: [{ id: "", error: message }] } }));
+      };
       const collectBlocks = () => {
         const blocks = [];
         for (let page = from; page <= to; page += 1) {
@@ -1649,6 +1662,7 @@
           if (!browser) {
             const reply2 = await api.get("/api/translate/blocks", { address, lang, from, to });
             if (cancelled || !reply2.ok) return;
+            failures = 0;
             setState({
               translations: reply2.translations || {},
               missing: reply2.missing || [],
@@ -1659,13 +1673,16 @@
             const hasMissing = (reply2.missing || []).length > 0;
             if (hasMissing && !started) {
               started = true;
-              const accepted = await api.postJson("/api/translate/start", { address, from, to, lang }).catch(() => void 0);
+              let accepted;
+              try {
+                accepted = await api.postJson("/api/translate/start", { address, from, to, lang });
+              } catch (error) {
+                if (!cancelled) fail(error);
+                return;
+              }
               if (cancelled) return;
-              if (accepted !== void 0 && accepted.ok === false) {
-                setState((previous) => ({
-                  ...previous,
-                  status: { state: "failed", errors: [{ id: "", error: String(accepted.message || accepted.code || "\u7FFB\u8BD1\u65E0\u6CD5\u542F\u52A8") }] }
-                }));
+              if (accepted === void 0 || accepted === null || accepted.ok !== true) {
+                fail(accepted && (accepted.message || accepted.code) || "\u7FFB\u8BD1\u65E0\u6CD5\u542F\u52A8");
                 return;
               }
               timer = setTimeout(load, 600);
@@ -1682,6 +1699,7 @@
             setState({ translations: {}, missing: [], status: { state: "failed", error: reply.code } });
             return;
           }
+          failures = 0;
           const missing = [];
           for (const block of blocks) if (reply.translations[block.id] === void 0) missing.push(block.id);
           setState({
@@ -1691,7 +1709,14 @@
             status: missing.length === 0 ? { state: "done" } : { state: "partial", failed: missing.length }
           });
         } catch (error) {
-          if (!cancelled) report("translate", error, rangeKey);
+          if (cancelled) return;
+          report("translate", error, rangeKey);
+          failures += 1;
+          if (failures <= 3) {
+            timer = setTimeout(load, 800 * failures);
+            return;
+          }
+          fail(error);
         }
       };
       load();
@@ -1772,7 +1797,13 @@
       setHovered(annotation.id);
     };
     const commit = async (annotation) => {
-      if (props.onComment) await props.onComment(annotation, draft);
+      if (props.onComment) {
+        try {
+          await props.onComment(annotation, draft);
+        } catch {
+          return;
+        }
+      }
       setEditing(void 0);
     };
     return h(
@@ -2337,22 +2368,22 @@
     };
     React.useEffect(() => {
       let cancelled = false;
-      let timer;
       const tick = async () => {
         if (cancelled) return;
         await reload();
-        if (cancelled) return;
-        setStatus((current2) => {
-          if (current2.status === "building") timer = setTimeout(tick, 1200);
-          return current2;
-        });
       };
       void tick();
       return () => {
         cancelled = true;
-        clearTimeout(timer);
       };
     }, [reload]);
+    React.useEffect(() => {
+      if (status === void 0 || status === null || status.status !== "building") return void 0;
+      const timer = setTimeout(() => {
+        void reload();
+      }, 1200);
+      return () => clearTimeout(timer);
+    }, [status, reload]);
     const build = async (force) => {
       if (!address) return;
       setBusy(true);
@@ -2432,7 +2463,7 @@
           { style: { display: "flex", gap: 4 } },
           h(Btn, { onClick: () => {
             void build(true);
-          }, disabled: busy }, "\u91CD\u5EFA")
+          }, disabled: busy || semanticBusy }, "\u91CD\u5EFA")
         ),
         h(
           "div",
@@ -2470,7 +2501,7 @@
           { style: { display: "flex", gap: 4 } },
           h(Btn, { onClick: () => {
             void build(false);
-          }, disabled: busy || !address }, busy ? "\u5EFA\u5E93\u4E2D\u2026" : "\u4E3A\u5F53\u524D\u6587\u6863\u5EFA\u5E93")
+          }, disabled: busy || semanticBusy || !address }, busy ? "\u5EFA\u5E93\u4E2D\u2026" : "\u4E3A\u5F53\u524D\u6587\u6863\u5EFA\u5E93")
         ),
         h("div", { style: S.muted }, "\u5EFA\u5E93\u4F1A\u81EA\u52A8\u8BC6\u522B\u8FD9\u4EFD\u6807\u51C6\u7684\u6761\u6B3E\u53F7\u3001\u56FE\u8868\u6807\u6CE8\u3001\u4E49\u52A1\u8BCD\u4E0E\u672F\u8BED\u7AE0\uFF0C\u4E0D\u9650\u5B9A\u4E8E\u67D0\u4E00\u4E2A\u6807\u51C6\u3002")
       );
@@ -2500,7 +2531,7 @@
         h("button", {
           type: "button",
           title: "\u5220\u9664\u77E5\u8BC6\u5E93",
-          disabled: busy,
+          disabled: busy || semanticBusy,
           onClick: () => setPendingDelete(pendingDelete === item.kbId ? void 0 : item.kbId),
           style: { border: "none", background: "transparent", color: "inherit", cursor: "pointer", fontSize: 11 }
         }, "\u2715")
@@ -2553,6 +2584,28 @@
     const [state, setState] = React.useState({ status: "idle" });
     const [activeIndex, setActiveIndex] = React.useState(-1);
     const inputRef = React.useRef(null);
+    const runToken = React.useRef(0);
+    const searchAbort = React.useRef(null);
+    React.useEffect(() => () => {
+      runToken.current += 1;
+      if (searchAbort.current !== null) {
+        try {
+          searchAbort.current.abort();
+        } catch {
+        }
+        searchAbort.current = null;
+      }
+    }, []);
+    const cancelSearch = () => {
+      runToken.current += 1;
+      if (searchAbort.current !== null) {
+        try {
+          searchAbort.current.abort();
+        } catch {
+        }
+        searchAbort.current = null;
+      }
+    };
     const publish = (hits2, index) => {
       setActiveIndex(index);
       if (onMatches !== void 0) {
@@ -2572,6 +2625,7 @@
         regex: overrides.regex === void 0 ? regex : overrides.regex,
         wholeWord: overrides.wholeWord === void 0 ? wholeWord : overrides.wholeWord
       };
+      cancelSearch();
       if (String(needle).trim() === "") {
         setState({ status: "idle" });
         publish([], -1);
@@ -2581,9 +2635,14 @@
         setState({ status: "error", message: "\u6587\u6863\u5C1A\u672A\u5C31\u7EEA" });
         return;
       }
+      const token = runToken.current;
+      const controller = new AbortController();
+      searchAbort.current = controller;
+      const stale = () => controller.signal.aborted || runToken.current !== token;
       setState({ status: "loading" });
       try {
-        const reply = await source.search(needle, 500, flags);
+        const reply = await source.search(needle, 500, flags, controller.signal);
+        if (stale()) return;
         if (reply && reply.ok === false) {
           setState({ status: "error", message: reply.message || reply.error || "\u641C\u7D22\u5931\u8D25" });
           return;
@@ -2597,8 +2656,11 @@
         publish(hits2, hits2.length > 0 ? 0 : -1);
         if (hits2.length > 0 && onJump !== void 0) onJump(hits2[0].page);
       } catch (error) {
+        if (stale()) return;
         report("search", error);
         setState({ status: "error", message: String(error && error.message ? error.message : error) });
+      } finally {
+        if (searchAbort.current === controller) searchAbort.current = null;
       }
     };
     const hits = state.hits || [];
@@ -2641,6 +2703,7 @@
               else step(event.shiftKey ? -1 : 1);
             }
             if (event.key === "Escape") {
+              cancelSearch();
               setState({ status: "idle" });
               publish([], -1);
             }
@@ -3463,6 +3526,9 @@
     const transTo = Math.min(doc.pages || 1, currentPage + 2);
     const blocksByPage = useBlocksByPage(source, transFrom, transTo, bilingual && ready);
     const translation = useTranslations(address, source, blocksByPage, "zh", transFrom, transTo, bilingual && ready, transRevision);
+    const scrollOwnerRef = React.useRef("left");
+    const leftProgrammaticAt = React.useRef(0);
+    const rightProgrammaticAt = React.useRef(0);
     const syncColumns = React.useCallback((source2) => {
       if (!bilingual || syncing.current) return;
       const left = scrollerRef.current;
@@ -3477,6 +3543,7 @@
         const sections = right.querySelectorAll("[data-trans-page]");
         const target = sections[anchor.page - 1];
         if (target !== void 0 && target !== null) {
+          rightProgrammaticAt.current = Date.now();
           right.scrollTop = target.offsetTop + anchor.fraction * target.offsetHeight;
         }
       } else {
@@ -3484,6 +3551,7 @@
         if (anchor === void 0) return;
         const start = pageOffsets[anchor.page - 1] || 0;
         const end = pageOffsets[anchor.page] || start;
+        leftProgrammaticAt.current = Date.now();
         left.scrollTop = start + anchor.fraction * Math.max(1, end - start);
       }
     }, [bilingual, leftAnchor, rightAnchor, pageOffsets]);
@@ -3500,6 +3568,7 @@
         anchorDocRef.current = doc.docId;
         anchorRef.current = void 0;
         appliedWidthRef.current = void 0;
+        scrollOwnerRef.current = "left";
         left.scrollTop = 0;
       }
       const widthChanged = appliedWidthRef.current !== void 0 && appliedWidthRef.current !== sheetWidth;
@@ -3513,6 +3582,14 @@
       }
       if (bilingual) syncColumns("left");
     }, [bilingual, sheetWidth, ready, doc.docId, leftAnchor, pageOffsets, syncColumns]);
+    React.useLayoutEffect(() => {
+      if (!bilingual || !ready) {
+        scrollOwnerRef.current = "left";
+        return;
+      }
+      if (scrollOwnerRef.current === "right") return;
+      syncColumns("left");
+    }, [bilingual, ready, blocksByPage, translation.translations, textScale, sheetWidth, syncColumns]);
     const jumpToBlock = React.useCallback(async (page, blockId) => {
       jumpToPage(page);
       try {
@@ -3528,17 +3605,18 @@
     }, [address, doc.docId, jumpToPage]);
     const requestTranslation = React.useCallback((text, force) => {
       if (!text) return;
+      if (selectionAbort.current !== null) {
+        try {
+          selectionAbort.current.abort();
+        } catch {
+        }
+        selectionAbort.current = null;
+      }
       if (!force) {
         const cached = SELECTION_CACHE.get(text);
         if (cached !== void 0) {
           setSelectionResult({ status: "ready", text: cached, cached: true });
           return;
-        }
-      }
-      if (selectionAbort.current !== null) {
-        try {
-          selectionAbort.current.abort();
-        } catch {
         }
       }
       const controller = new AbortController();
@@ -3547,7 +3625,7 @@
       void (async () => {
         try {
           const reply = await api.postJson("/api/translate/text", { text, lang: "zh", address }, controller.signal);
-          if (controller.signal.aborted) return;
+          if (controller.signal.aborted || selectionAbort.current !== controller) return;
           if (reply.ok) {
             SELECTION_CACHE.set(text, reply.text);
             setSelectionResult({ status: "ready", text: reply.text, model: reply.model });
@@ -3555,7 +3633,7 @@
             setSelectionResult({ status: "error", message: reply.message || "\u7FFB\u8BD1\u5931\u8D25" });
           }
         } catch (error) {
-          if (controller.signal.aborted) return;
+          if (controller.signal.aborted || selectionAbort.current !== controller) return;
           setSelectionResult({ status: "error", message: String(error && error.message ? error.message : error) });
         }
       })();
@@ -3570,17 +3648,23 @@
       const all = node.querySelectorAll("span[data-w]");
       let first;
       let last;
+      let page;
+      let lastOnPage;
       for (let index = 0; index < all.length; index += 1) {
         const span = all[index];
         if (!range.intersectsNode(span)) continue;
-        if (first === void 0) first = span;
+        if (first === void 0) {
+          first = span;
+          page = Number(span.getAttribute("data-page"));
+        }
+        if (Number(span.getAttribute("data-page")) === page) lastOnPage = span;
         last = span;
       }
       if (first === void 0 || last === void 0) return void 0;
       return {
-        page: Number(first.getAttribute("data-page")),
+        page,
         fromWord: Number(first.getAttribute("data-w")),
-        toWord: Number(last.getAttribute("data-w"))
+        toWord: Number((lastOnPage || first).getAttribute("data-w"))
       };
     }, []);
     React.useEffect(() => {
@@ -3638,10 +3722,15 @@
       }
       const rect = range.getBoundingClientRect();
       const paneRect = pane.getBoundingClientRect();
+      const firstPage = Number(spans[0].getAttribute("data-page"));
+      let lastOnFirstPage = spans[0];
+      for (const span of spans) {
+        if (Number(span.getAttribute("data-page")) === firstPage) lastOnFirstPage = span;
+      }
       const range0 = {
-        page: Number(spans[0].getAttribute("data-page")),
+        page: firstPage,
         fromWord: Number(spans[0].getAttribute("data-w")),
-        toWord: Number(spans[spans.length - 1].getAttribute("data-w"))
+        toWord: Number(lastOnFirstPage.getAttribute("data-w"))
       };
       setHighlight(range0);
       setSelection({
@@ -3714,11 +3803,15 @@
     }, [address, notes]);
     const saveNoteComment = React.useCallback(async (annotation, comment) => {
       try {
-        await api.postJson(annotationRoute, { address, action: "comment", id: annotation.id, comment });
+        const reply = await api.postJson(annotationRoute, { address, action: "comment", id: annotation.id, comment });
+        if (reply === void 0 || reply === null || reply.ok === false) {
+          throw new Error(reply && (reply.message || reply.code) || "\u6279\u6CE8\u4FDD\u5B58\u5931\u8D25");
+        }
         notes.reload();
         setEditingNote(void 0);
       } catch (error) {
         report("annotation-comment", error);
+        throw error;
       }
     }, [address, notes]);
     const focusAnnotation = React.useCallback((annotation) => {
@@ -3796,8 +3889,31 @@
       setRefPreview(void 0);
     }, []);
     const [explainState, setExplainState] = React.useState({ status: "idle" });
+    const explainRun = React.useRef(0);
+    const explainAbort = React.useRef(null);
+    React.useEffect(() => () => {
+      explainRun.current += 1;
+      if (explainAbort.current !== null) {
+        try {
+          explainAbort.current.abort();
+        } catch {
+        }
+        explainAbort.current = null;
+      }
+    }, []);
     const runExplain = React.useCallback(async () => {
       if (selection === void 0 || !selection.text) return;
+      if (explainAbort.current !== null) {
+        try {
+          explainAbort.current.abort();
+        } catch {
+        }
+      }
+      const controller = new AbortController();
+      explainAbort.current = controller;
+      explainRun.current += 1;
+      const runId = explainRun.current;
+      const stale = () => controller.signal.aborted || explainRun.current !== runId;
       setSideOpen(true);
       setSideView("explain");
       setExplainState({ status: "loading", streamText: "" });
@@ -3811,7 +3927,8 @@
             page: selection.page,
             text: selection.text,
             document: doc.fileName
-          });
+          }, controller.signal);
+          if (stale()) return;
           if (reply.ok) setExplainState({ status: "ready", data: reply.explanation });
           else setExplainState({ status: "error", message: reply.message || reply.code || "\u89E3\u91CA\u5931\u8D25" });
           return;
@@ -3822,6 +3939,7 @@
           text: selection.text,
           document: doc.fileName
         }, (event) => {
+          if (stale()) return;
           if (event.type === "delta" && typeof event.text === "string") {
             setExplainState((previous) => ({
               status: "loading",
@@ -3832,15 +3950,19 @@
           } else if (event.type === "error") {
             failure = event.message || "\u89E3\u91CA\u5931\u8D25";
           }
-        });
+        }, controller.signal);
+        if (stale()) return;
         if (failure !== void 0) setExplainState({ status: "error", message: failure });
         else if (finished !== void 0) setExplainState({ status: "ready", data: finished });
         else setExplainState({ status: "error", message: "\u89E3\u91CA\u6D41\u4E2D\u65AD" });
       } catch (error) {
+        if (stale()) return;
         report("explain", error);
         setExplainState({ status: "error", message: String(error && error.message ? error.message : error) });
+      } finally {
+        if (explainAbort.current === controller) explainAbort.current = null;
       }
-    }, [selection, address]);
+    }, [selection, address, doc.fileName, source]);
     const restoreKeyRef = React.useRef(void 0);
     React.useEffect(() => {
       const node = scrollerRef.current;
@@ -3910,6 +4032,7 @@
     const onScroll = React.useCallback(() => {
       const node = scrollerRef.current;
       if (node === null || !ready) return;
+      if (Date.now() - leftProgrammaticAt.current > 120) scrollOwnerRef.current = "left";
       const anchor = scrollAnchor(pageOffsets, node.scrollTop);
       anchorRef.current = anchor;
       setCurrentPage((current) => current === anchor.page ? current : anchor.page);
@@ -4309,7 +4432,7 @@
                 "div",
                 { style: { display: "flex", gap: 4, marginTop: 4 } },
                 h(Btn, { onClick: () => {
-                  void saveNoteComment(annotation, editingNote.draft);
+                  void saveNoteComment(annotation, editingNote.draft).catch(() => void 0);
                 } }, "\u4FDD\u5B58"),
                 h(Btn, { onClick: () => setEditingNote(void 0) }, "\u53D6\u6D88")
               )
@@ -4449,7 +4572,10 @@
         bodySize: doc.bodyFontSize || 10.5,
         onJump: jumpToBlock,
         scrollerRef: rightRef,
-        onScroll: () => syncColumns("right")
+        onScroll: () => {
+          if (Date.now() - rightProgrammaticAt.current > 120) scrollOwnerRef.current = "right";
+          syncColumns("right");
+        }
       }) : null;
       content = h("div", {
         style: { display: "flex", flex: "1 1 auto", minHeight: 0, minWidth: 0 }

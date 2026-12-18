@@ -39,6 +39,12 @@ import { MODEL_CACHE, loadPageModel, openSource, touchModel } from './sources.js
             }
             setState({
               status: 'ready',
+              // `docId` and `kind` are part of the document identity: reading-position
+              // memory, model pinning, the page-model cache keys and annotations all
+              // key on them. They were dropped here once, which silently disabled the
+              // per-document scroll restore and pinned no models at all.
+              docId: source.docId,
+              kind: source.kind,
               pages: source.pages,
               pageSizes: source.pageSizes,
               outline: source.outline,
@@ -204,6 +210,12 @@ import { MODEL_CACHE, loadPageModel, openSource, touchModel } from './sources.js
         let cancelled = false
         let timer
         let started = false
+        let failures = 0
+        const fail = (error) => {
+          const message = String(error && error.message ? error.message : error || '翻译请求失败')
+          // Keep already-fetched translations visible; only the status flips.
+          setState(previous => ({ ...previous, status: { state: 'failed', errors: [{ id: '', error: message }] } }))
+        }
         const collectBlocks = () => {
           const blocks = []
           for (let page = from; page <= to; page += 1) {
@@ -216,6 +228,7 @@ import { MODEL_CACHE, loadPageModel, openSource, touchModel } from './sources.js
             if (!browser) {
               const reply = await api.get('/api/translate/blocks', { address: address, lang: lang, from: from, to: to })
               if (cancelled || !reply.ok) return
+              failures = 0
               setState({
                 translations: reply.translations || {},
                 missing: reply.missing || [],
@@ -233,16 +246,19 @@ import { MODEL_CACHE, loadPageModel, openSource, touchModel } from './sources.js
               // turn into a start/retry loop.
               if (hasMissing && !started) {
                 started = true
-                const accepted = await api.postJson('/api/translate/start', { address: address, from: from, to: to, lang: lang }).catch(() => undefined)
+                let accepted
+                try {
+                  accepted = await api.postJson('/api/translate/start', { address: address, from: from, to: to, lang: lang })
+                } catch (error) {
+                  if (!cancelled) fail(error)
+                  return
+                }
                 if (cancelled) return
-                if (accepted !== undefined && accepted.ok === false) {
+                if (accepted === undefined || accepted === null || accepted.ok !== true) {
                   // The Host refused to start (no model configured, no translatable
-                  // blocks, document not ready): say so instead of showing "待翻译…"
-                  // forever with no explanation.
-                  setState(previous => ({
-                    ...previous,
-                    status: { state: 'failed', errors: [{ id: '', error: String(accepted.message || accepted.code || '翻译无法启动') }] },
-                  }))
+                  // blocks, document not ready) or the request itself failed: say so
+                  // instead of showing "待翻译…" forever with no explanation.
+                  fail(accepted && (accepted.message || accepted.code) || '翻译无法启动')
                   return
                 }
                 timer = setTimeout(load, 600)
@@ -259,6 +275,7 @@ import { MODEL_CACHE, loadPageModel, openSource, touchModel } from './sources.js
               setState({ translations: {}, missing: [], status: { state: 'failed', error: reply.code } })
               return
             }
+            failures = 0
             const missing = []
             for (const block of blocks) if (reply.translations[block.id] === undefined) missing.push(block.id)
             setState({
@@ -268,7 +285,16 @@ import { MODEL_CACHE, loadPageModel, openSource, touchModel } from './sources.js
               status: missing.length === 0 ? { state: 'done' } : { state: 'partial', failed: missing.length },
             })
           } catch (error) {
-            if (!cancelled) report('translate', error, rangeKey)
+            if (cancelled) return
+            report('translate', error, rangeKey)
+            // A transient poll failure must not freeze the window at its last
+            // "running" snapshot: retry a few times with backoff, then show error.
+            failures += 1
+            if (failures <= 3) {
+              timer = setTimeout(load, 800 * failures)
+              return
+            }
+            fail(error)
           }
         }
         load()

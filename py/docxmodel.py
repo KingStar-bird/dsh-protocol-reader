@@ -248,12 +248,17 @@ def build(path: Path, cache: Path, force: bool, max_pages: int | None) -> int:
     current: list[dict] = []
 
     def flush_page() -> None:
-        nonlocal y, words, current
+        # `page_blocks` is the list a page owns. It must be a fresh list after a
+        # page break: appending to the old one kept mutating pages already added
+        # to `pages`, so every page ended up sharing one cumulative block list
+        # and a multi-page DOCX reported every paragraph on every page.
+        nonlocal y, words, current, page_blocks
         pages.append(current)
         words_page.append(words)
         y = MARGIN_TOP
         words = []
         current = []
+        page_blocks = []
 
     section = None
     chapter = None
@@ -403,6 +408,7 @@ def build(path: Path, cache: Path, force: bool, max_pages: int | None) -> int:
         "path": str(path),
         "fileName": path.name,
         "bytes": path.stat().st_size,
+        "mtimeMs": int(path.stat().st_mtime * 1000),
         "pages": total_pages,
         "pageSizes": [[round(PAGE_W, 3), round(PAGE_H, 3)] for _ in range(total_pages)],
         "outline": outline,

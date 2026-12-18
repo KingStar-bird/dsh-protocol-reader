@@ -60,7 +60,15 @@ import { clamp, mergeRectRows, rangeRects, sx, wordRangeForOffsets, buildRefLook
       }
 
       const commit = async (annotation) => {
-        if (props.onComment) await props.onComment(annotation, draft)
+        if (props.onComment) {
+          try {
+            await props.onComment(annotation, draft)
+          } catch {
+            // The save failed (already reported): keep the editor open with the
+            // draft so the reviewer can retry instead of losing what they typed.
+            return
+          }
+        }
         setEditing(undefined)
       }
 

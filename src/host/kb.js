@@ -13,7 +13,7 @@
 import { createHash } from 'node:crypto'
 import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { basename, join } from 'node:path'
+import { basename, join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { runPythonEvents } from './jobs.js'
@@ -194,6 +194,18 @@ export class KbService {
     if (!opened.ok || opened.doc === undefined) return { status: opened.status }
     const job = this.jobs.get(address)
     const record = await this.find({ path: opened.resolved.resolvedPath })
+    // A running (re)build must win over an existing record: otherwise `status`
+    // kept reporting the old KB as "ready" while the new one was being generated,
+    // so the panel never showed progress, stopped polling, and later displayed
+    // stale stats / a stale kbId (semantic embed then targeted the old id).
+    if (job !== undefined && job.state === 'running') {
+      return {
+        status: 'building',
+        progress: job.progress,
+        errors: job.errors,
+        ...(record !== undefined ? { previousKbId: record.kbId, fresh: record.sourceSha256 === opened.doc.sha256 } : {}),
+      }
+    }
     if (record !== undefined) {
       const sameContent = record.sourceSha256 === opened.doc.sha256
       return {
@@ -205,9 +217,6 @@ export class KbService {
         profile: record.profile,
         builtAt: record.builtAt,
       }
-    }
-    if (job !== undefined && job.state === 'running') {
-      return { status: 'building', progress: job.progress, errors: job.errors }
     }
     if (job !== undefined && job.state === 'failed') return { status: 'failed', error: job.error }
     return { status: 'absent' }
@@ -354,11 +363,24 @@ export class KbService {
       && (wantedPath === undefined || registryKeyOf(item) === wantedPath))
     if (index === -1) return { removed: false, reason: 'not-found' }
     const [entry] = registry.items.splice(index, 1)
+    // Do not delete a KB directory while its semantic index is being built: the
+    // embedding process still writes `semantic.sqlite` there. Restore the entry
+    // and report the refusal instead of leaving a half-deleted KB registered.
+    if (entry.kbDir && this.semantic.building !== undefined && this.semantic.building.has(entry.kbDir)) {
+      registry.items.splice(index, 0, entry)
+      return { removed: false, reason: 'embedding', entry }
+    }
     await this.saveRegistry()
     // Another document with identical content still points at this directory.
     const stillUsed = registry.items.some(item => item.kbDir === entry.kbDir)
     let directoryRemoved = false
-    if (!stillUsed && entry.kbDir && entry.kbDir.startsWith(this.root)) {
+    // Only delete a directory that is strictly inside the KB root. A prefix test
+    // without a separator also matched sibling roots sharing a prefix (old
+    // `.../kb-v1` after `kbRoot` moved to `.../kb`) and would have removed them.
+    const rootPath = resolve(this.root)
+    const kbPath = entry.kbDir ? resolve(entry.kbDir) : ''
+    const insideRoot = kbPath !== '' && kbPath !== rootPath && kbPath.startsWith(rootPath + sep)
+    if (!stillUsed && insideRoot) {
       try {
         await rm(entry.kbDir, { recursive: true, force: true })
         directoryRemoved = true
@@ -483,7 +505,9 @@ export class KbService {
           reason,
           stale: semanticStatus.stale === true,
           hint: reason === 'stale'
-            ? 'the KB was rebuilt after the semantic index was made; run protocol_kb op "embed" (or /api/kb/embed) again'
+            ? (semanticStatus.modelChanged === true
+              ? 'the embedding model changed since the index was built; run protocol_kb op "embed" (or /api/kb/embed) again'
+              : 'the KB was rebuilt after the semantic index was made; run protocol_kb op "embed" (or /api/kb/embed) again')
             : reason === 'model-missing'
               ? 'embedding model not installed; keyword search only'
               : 'semantic index not built for this KB; run protocol_kb op "embed" (or /api/kb/embed) once',
@@ -558,6 +582,14 @@ export class KbService {
   async embed(kbId) {
     const entry = await this.find({ kbId })
     if (entry === undefined) throw new Error(`unknown knowledge base: ${kbId}`)
+    // Refuse to embed a KB that is being rebuilt under the same directory: the
+    // sqlite artifact would race the rebuild's own writes and the index could be
+    // left describing rows from two different KB versions.
+    for (const job of this.jobs.values()) {
+      if (job.state === 'running' && job.kbDir === entry.kbDir) {
+        throw Object.assign(new Error('the knowledge base is being rebuilt; wait for it to finish before building the semantic index'), { code: 'kb-building' })
+      }
+    }
     return this.semantic.build(entry.kbDir)
   }
 

@@ -107,6 +107,14 @@ export async function runGeometry(suite) {
     suite.ok('running header stripped from page 9', !built.blocks.some(block => block.textNorm.includes('Proprietary')), `dropped ${ninth.words.length - built.keptWords.length} words`)
     suite.ok('all word boxes are normalized', ninth.words.every(word => word.b.every(value => value >= 0 && value <= 1)))
     suite.ok('kept words exclude furniture', built.keptWords.length < ninth.words.length)
+    // The word layer emits `word.i` as `data-w`, and selection / annotation code
+    // uses that value as an index into `model.words`. The kept words must
+    // therefore be numbered 0..n-1 by their array position — not by their
+    // pre-filter rank (that made every index wrong on a page with a running header).
+    suite.ok('kept words are renumbered to their array position', built.keptWords.every((word, index) => word.i === index), `${built.keptWords[0] && built.keptWords[0].i}..${built.keptWords[built.keptWords.length - 1] && built.keptWords[built.keptWords.length - 1].i} for ${built.keptWords.length} words`)
+    suite.ok('the first kept word does not start at a dropped word index', built.keptWords[0].i === 0 && built.keptWords[built.keptWords.length - 1].i === built.keptWords.length - 1)
+    const keptText = built.keptWords.map(word => word.t).join(' ')
+    suite.ok('the kept word list spells the block text in order', built.blocks.every(block => keptText.includes(block.textNorm.split(' ').slice(0, 5).join(' '))), built.keptWords.length + ' words')
 
     const eleventh = await wordsOf(pdfjs, document, 11, model)
     const captions = model.buildBlocks(eleventh.words, { drop: analysis.drop, bodySize: analysis.bodySize })

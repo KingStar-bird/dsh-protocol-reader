@@ -28,6 +28,24 @@ function SearchPanel(props) {
   const [state, setState] = React.useState({ status: 'idle' })
   const [activeIndex, setActiveIndex] = React.useState(-1)
   const inputRef = React.useRef(null)
+  /** Monotonic run id + in-flight request: only the newest search may publish/jump. */
+  const runToken = React.useRef(0)
+  const searchAbort = React.useRef(null)
+  React.useEffect(() => () => {
+    runToken.current += 1
+    if (searchAbort.current !== null) {
+      try { searchAbort.current.abort() } catch { /* already settled */ }
+      searchAbort.current = null
+    }
+  }, [])
+
+  const cancelSearch = () => {
+    runToken.current += 1
+    if (searchAbort.current !== null) {
+      try { searchAbort.current.abort() } catch { /* already settled */ }
+      searchAbort.current = null
+    }
+  }
 
   /** Publish the hit ranges for the page sheets, and which one is active. */
   const publish = (hits, index) => {
@@ -61,6 +79,11 @@ function SearchPanel(props) {
       regex: overrides.regex === undefined ? regex : overrides.regex,
       wholeWord: overrides.wholeWord === undefined ? wholeWord : overrides.wholeWord,
     }
+    // A newer run (keystroke, toggle, clearing) supersedes the one in flight. Without
+    // this, a slow earlier search could resolve last and overwrite the newer
+    // results, or jump the reader to a hit after the input was cleared / the panel
+    // was closed.
+    cancelSearch()
     if (String(needle).trim() === '') {
       setState({ status: 'idle' })
       publish([], -1)
@@ -70,9 +93,14 @@ function SearchPanel(props) {
       setState({ status: 'error', message: '\u6587\u6863\u5c1a\u672a\u5c31\u7eea' })
       return
     }
+    const token = runToken.current
+    const controller = new AbortController()
+    searchAbort.current = controller
+    const stale = () => controller.signal.aborted || runToken.current !== token
     setState({ status: 'loading' })
     try {
-      const reply = await source.search(needle, 500, flags)
+      const reply = await source.search(needle, 500, flags, controller.signal)
+      if (stale()) return
       if (reply && reply.ok === false) {
         setState({ status: 'error', message: reply.message || reply.error || '\u641c\u7d22\u5931\u8d25' })
         return
@@ -87,8 +115,11 @@ function SearchPanel(props) {
       // Jump to the first hit, like a browser's find bar.
       if (hits.length > 0 && onJump !== undefined) onJump(hits[0].page)
     } catch (error) {
+      if (stale()) return
       report('search', error)
       setState({ status: 'error', message: String(error && error.message ? error.message : error) })
+    } finally {
+      if (searchAbort.current === controller) searchAbort.current = null
     }
   }
 
@@ -136,6 +167,7 @@ function SearchPanel(props) {
             else step(event.shiftKey ? -1 : 1)
           }
           if (event.key === 'Escape') {
+            cancelSearch()
             setState({ status: 'idle' })
             publish([], -1)
           }

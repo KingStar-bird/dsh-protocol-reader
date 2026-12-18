@@ -122,18 +122,31 @@ export async function runTranslationMemory(suite) {
     suite.ok('the memory returns the same wording', t1.text === t2.text && t1.text.startsWith('选译:'), String(t2.text).slice(0, 40))
 
     suite.group('fuzzy translation memory (P2-12)')
-    const { fuzzyTokens, fuzzyGuard, fuzzySimilarity, TM_FUZZY_SAFE_WORDS } = await import(pathToFileURL(join(ROOT, 'src', 'host', 'translate.js')).href)
+    const { fuzzyTokens, fuzzyGuard, fuzzySimilarity, TM_FUZZY_SAFE_WORDS, TM_FUZZY_EQUIVALENT } = await import(pathToFileURL(join(ROOT, 'src', 'host', 'translate.js')).href)
     const sim = (a, b) => fuzzySimilarity(fuzzyTokens(a), fuzzyTokens(b))
     const guard = (a, b) => fuzzyGuard(fuzzyTokens(a), fuzzyTokens(b))
-    suite.ok('the safe-word set is tiny', TM_FUZZY_SAFE_WORDS.size === 5 && [...TM_FUZZY_SAFE_WORDS].every(word => ['a', 'an', 'the', 'that', 'which'].includes(word)), [...TM_FUZZY_SAFE_WORDS].join(','))
+    suite.ok('only articles are interchangeable', TM_FUZZY_SAFE_WORDS.size === 3 && [...TM_FUZZY_SAFE_WORDS].every(word => ['a', 'an', 'the'].includes(word)) && TM_FUZZY_EQUIVALENT.size === 3, [...TM_FUZZY_SAFE_WORDS].join(','))
     suite.ok('article swap is similar enough for reuse', sim('The responder shall drop the packet.', 'A responder shall drop a packet.') >= 0.75 && guard('The responder shall drop the packet.', 'A responder shall drop a packet.'), sim('The responder shall drop the packet.', 'A responder shall drop a packet.').toFixed(3))
-    suite.ok('relative-pronoun swap passes the guard', guard('The packet that arrives is dropped.', 'The packet which arrives is dropped.'))
+    suite.ok('"a" and "an" in the same slot are equivalent', guard('Send a packet now.', 'Send an packet now.'))
+    suite.ok('relative pronouns are content words: that vs which is not reused', !guard('The packet that arrives is dropped.', 'The packet which arrives is dropped.'))
+    suite.ok('a demonstrative "that" is not swapped for "the"', !guard('Set that timer to the default.', 'Set the timer to the default.'), sim('Set that timer to the default.', 'Set the timer to the default.').toFixed(3))
+    suite.ok('inserting an article is not reused', !guard('Responder shall drop the packet.', 'The responder shall drop the packet.'))
     suite.ok('an inserted "not" is never reused', !guard('The responder shall drop the packet.', 'The responder shall not drop the packet.'))
     suite.ok('a plural change is never reused', !guard('The responder shall drop the packet.', 'The responder shall drop the packets.'))
     suite.ok('a swapped actor is never reused', !guard('The responder shall drop the packet.', 'The requester shall drop the packet.'))
     suite.ok('a changed condition word is never reused', !guard('The responder shall drop the packet if the header is invalid.', 'The responder shall drop the packet when the header is invalid.'))
     suite.ok('a changed verb is never reused', !guard('The responder shall drop the packet.', 'The responder shall forward the packet.'))
     suite.ok('reordered content words are never reused', !guard('The responder shall drop the packet.', 'The packet shall drop the responder.'))
+    // Operators, signs and units are tokens now: dropping them made these pairs
+    // identical to the old tokenizer, so a translation of "< 5" could be reused
+    // for "> 5" (Dice 1.0, guard passed).
+    suite.ok('tokens keep comparators and signs', fuzzyTokens('the value shall be < 5.').includes('<') && fuzzyTokens('the value shall be -1.').includes('-') && fuzzyTokens('the length shall be 10%.').includes('%'), fuzzyTokens('the value shall be < 5.').join(' '))
+    suite.ok('a comparator change (< vs >) is never reused', !guard('The value shall be < 5.', 'The value shall be > 5.'))
+    suite.ok('a comparator change (<= vs >=) is never reused', !guard('The value shall be <= 5.', 'The value shall be >= 5.'))
+    suite.ok('a sign change (-1 vs +1) is never reused', !guard('The value shall be -1.', 'The value shall be +1.'))
+    suite.ok('a unit change (10 vs 10%) is never reused', !guard('The length shall be 10.', 'The length shall be 10%.'))
+    suite.ok('an operator change (* vs +) is never reused', !guard('The value shall be x * 2.', 'The value shall be x + 2.'))
+    suite.ok('decimals and identifiers stay single tokens', fuzzyTokens('Section 9.6.1.5, C9-26 and P_Key: 1.5').join('|') === 'section|9.6.1.5|c9-26|and|p_key|1.5', fuzzyTokens('Section 9.6.1.5, C9-26 and P_Key: 1.5').join('|'))
     suite.ok('identical text passes trivially', sim('A packet is dropped.', 'A packet is dropped.') === 1 && guard('A packet is dropped.', 'A packet is dropped.'))
     suite.ok('short fragments are not fuzzy-matched', fuzzyTokens('send ACKs').length < 3)
 
@@ -209,6 +222,19 @@ export async function runTranslationMemory(suite) {
     const beforeForget = fake3.calls.length
     const afterForget = await forgetService.ensure({ cacheDir: join(work, 'gc'), lang: 'zh', model: model2, blocks: [{ id: 'b1', text: forgetVariant }] })
     suite.ok('after forgetting the base row the model is called again', afterForget.fuzzy === 0 && fake3.calls.length === beforeForget + 1, `fuzzy ${afterForget.fuzzy}, ${fake3.calls.length - beforeForget} call(s)`)
+
+    suite.group('selection translation honours the requested language')
+    const { languageNameOf, TRANSLATE_LANGUAGE_NAMES } = await import(pathToFileURL(join(ROOT, 'src', 'host', 'translate.js')).href)
+    suite.ok('known language codes map to prompt-ready names', languageNameOf('zh') === 'Simplified Chinese' && languageNameOf('ja') === 'Japanese' && languageNameOf('zh-TW') === 'Traditional Chinese', [languageNameOf('zh'), languageNameOf('ja'), languageNameOf('zh-TW')].join(','))
+    suite.ok('the mapping covers the supported target languages', ['zh', 'ja', 'ko', 'en'].every(code => typeof TRANSLATE_LANGUAGE_NAMES[code] === 'string'))
+    const langFake = makeLlm()
+    const langService = new TranslateService({ get: (name) => (name === 'llm' ? langFake.llm : undefined) }, { translateModel: { provider: 'p', model: 'm' }, tmRoot: join(work, 'tm-lang') })
+    await langService.translateText('The responder shall drop the packet.', 'ja')
+    const jaCall = langFake.calls[langFake.calls.length - 1]
+    suite.ok('a Japanese selection is prompted in Japanese', jaCall !== undefined && /into Japanese\./.test(jaCall.system) && /Translate to Japanese:/.test(jaCall.messages[0].content[0].text) && !/Simplified Chinese/.test(jaCall.system) && !/Simplified Chinese/.test(jaCall.messages[0].content[0].text), jaCall && jaCall.messages[0].content[0].text.slice(0, 60))
+    suite.ok('a Japanese selection is not served to a Chinese request', (await langService.translateText('The responder shall drop the packet.', 'zh')).text !== undefined && langFake.calls.length === 2, `${langFake.calls.length} call(s)`)
+    const zhCall = langFake.calls[langFake.calls.length - 1]
+    suite.ok('a Chinese selection still asks for Simplified Chinese', /Translate to Simplified Chinese:/.test(zhCall.messages[0].content[0].text), zhCall.messages[0].content[0].text.slice(0, 55))
   } finally {
     rmSync(work, { recursive: true, force: true })
   }

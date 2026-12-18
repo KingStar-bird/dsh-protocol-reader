@@ -163,10 +163,118 @@ def main() -> int:
 
     table_cell_unit()
     term_candidate_unit()
+    docx_pagination_unit()
+    semantic_fingerprint_unit()
 
     total = len(PASSES) + len(FAILURES)
     print(f"\n  builder: {len(PASSES)}/{total} passed")
     return 0 if not FAILURES else 1
+
+
+def semantic_fingerprint_unit() -> None:
+    """Semantic index staleness: content edits and embedding-model changes."""
+    import importlib.util
+
+    print("  -- semantic index fingerprints (unit) " + "-" * 25)
+    spec = importlib.util.spec_from_file_location("embed_unit", ROOT / "py" / "embed.py")
+    assert spec is not None and spec.loader is not None
+    embed = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(embed)
+    rows = [{"blockId": "p1b1", "quote": "The responder shall drop the packet."}, {"blockId": "p1b2", "quote": "The requester shall retry."}]
+    edited = [{"blockId": "p1b1", "quote": "The responder must drop the packet."}, {"blockId": "p1b2", "quote": "The requester shall retry."}]
+    ok("an unchanged row set hashes the same", embed.source_hash(rows) == embed.source_hash([dict(row) for row in rows]))
+    # "shall" -> "must": same blockId, same length (20 -> 20 for the quote); the old
+    # length-only fingerprint did not change and the index stayed marked current.
+    ok("a same-length wording edit changes the fingerprint", embed.source_hash(rows) != embed.source_hash(edited), f"{embed.source_hash(rows)} vs {embed.source_hash(edited)}")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        kb = Path(tmp) / "kb"
+        kb.mkdir()
+        (kb / "clauses.jsonl").write_text("\n".join(json.dumps(row) for row in rows) + "\n", encoding="utf-8")
+        model_a = Path(tmp) / "model-a"
+        model_b = Path(tmp) / "model-b"
+        for index, model in enumerate((model_a, model_b)):
+            (model / "onnx").mkdir(parents=True)
+            (model / "tokenizer.json").write_text('{"model": {"type": "BPE"}}', encoding="utf-8")
+            (model / "onnx" / "model_quantized.onnx").write_bytes(b"onnx-" + bytes([index]) * 32)
+
+        def write_index(source_hash: str, stamp: str) -> None:
+            artifact = kb / "semantic.sqlite"
+            if artifact.exists():
+                artifact.unlink()
+            connection = sqlite3.connect(str(artifact))
+            try:
+                connection.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+                connection.execute("CREATE TABLE clause_vectors (id INTEGER PRIMARY KEY, blockId TEXT, page INTEGER, section TEXT, kind TEXT, vec BLOB)")
+                meta = {"version": "1", "model": model_a.name, "dim": "384", "clauses": "2", "sourceHash": source_hash, "builtAt": "now", "buildMs": "1"}
+                if stamp:
+                    meta["modelStamp"] = stamp
+                connection.executemany("INSERT INTO meta VALUES (?,?)", list(meta.items()))
+                connection.executemany("INSERT INTO clause_vectors VALUES (?,?,?,?,?,?)", [(i, row["blockId"], 1, "s1", "requirement", b"\0" * 8) for i, row in enumerate(rows)])
+                connection.commit()
+            finally:
+                connection.close()
+
+        stamp_a = embed.model_stamp(model_a)
+        stamp_b = embed.model_stamp(model_b)
+        ok("the model stamp identifies the model files", bool(stamp_a) and bool(stamp_b) and stamp_a != stamp_b, f"{stamp_a} vs {stamp_b}")
+        write_index(embed.source_hash(rows), stamp_a)
+        current = embed.status(kb, model_a)
+        ok("a matching index reports fresh", current["available"] is True and current["stale"] is False and current.get("modelChanged") is False, json.dumps(current))
+        # Different model with the same (384) dimension: the old code only compared
+        # the source hash, so it reported fresh and dotted vectors across models.
+        other = embed.status(kb, model_b)
+        ok("a different embedding model is detected even at the same dimension", other["stale"] is True and other["modelChanged"] is True and other["sourceChanged"] is False, json.dumps(other))
+        # Replaced model files under the same directory name also invalidate.
+        (model_a / "onnx" / "model_quantized.onnx").write_bytes(b"replaced-" + b"x" * 40)
+        replaced = embed.status(kb, model_a)
+        ok("replaced model files under the same name invalidate the index", replaced["stale"] is True and replaced["modelChanged"] is True, json.dumps(replaced))
+        # Same-length edit in the KB while the model stays the same.
+        (kb / "clauses.jsonl").write_text("\n".join(json.dumps(row) for row in edited) + "\n", encoding="utf-8")
+        write_index(embed.source_hash(rows), embed.model_stamp(model_b))
+        changed = embed.status(kb, model_b)
+        ok("a same-length clause edit in the KB is detected as stale", changed["stale"] is True and changed["sourceChanged"] is True and changed["modelChanged"] is False, json.dumps(changed))
+        # An index without a stamp predates the check and is rebuilt once.
+        write_index(embed.source_hash(edited), "")
+        legacy = embed.status(kb, model_b)
+        ok("an index without a model stamp is stale once", legacy["stale"] is True and legacy["modelChanged"] is True, json.dumps(legacy))
+
+
+def docx_pagination_unit() -> None:
+    """A multi-page DOCX must not duplicate blocks across pages."""
+    import importlib.util
+
+    print("  -- docx pagination (unit) " + "-" * 34)
+    try:
+        from docx import Document
+    except ImportError:
+        ok("python-docx is installed for the pagination test", False, "pip install python-docx")
+        return
+    spec = importlib.util.spec_from_file_location("docxmodel_unit", ROOT / "py" / "docxmodel.py")
+    assert spec is not None and spec.loader is not None
+    dm = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(dm)
+    with tempfile.TemporaryDirectory() as tmp:
+        docx_path = Path(tmp) / "long.docx"
+        document = Document()
+        for number in range(1, 61):
+            document.add_paragraph(f"Paragraph {number:02d} " + ("queue pair state transition requires a valid header. " * 4))
+        document.save(str(docx_path))
+        cache = Path(tmp) / "cache"
+        cache.mkdir()
+        dm.build(docx_path, cache, True, None)
+        meta = json.loads((cache / "doc.json").read_text(encoding="utf-8"))
+        pages = [json.loads((cache / "pages" / f"p{n:04d}.json").read_text(encoding="utf-8")) for n in range(1, meta["pages"] + 1)]
+        blocks = [block for page in pages for block in page["blocks"]]
+        texts = [block["text"] for block in blocks]
+        ok("multi-page DOCX produces several pages", meta["pages"] >= 2, f'{meta["pages"]} pages')
+        ok("each paragraph appears exactly once", len(blocks) == 60 and len(set(texts)) == 60, f"{len(blocks)} blocks, {len(set(texts))} distinct")
+        ok("no page carries the whole document", all(len(page["blocks"]) < 60 for page in pages), str([len(page["blocks"]) for page in pages]))
+        ok("block ids are unique across pages", len({block["id"] for block in blocks}) == len(blocks))
+        ok("each block's word range lies inside its own page", all(0 <= block["wordFrom"] <= block["wordTo"] < len(page["words"]) for page in pages for block in page["blocks"]),
+           str([(page["page"], len(page["words"]), len(page["blocks"])) for page in pages][:4]))
+        ok("page text is the page's own blocks", all(page["text"] == "\n".join(block["text"] for block in page["blocks"]) for page in pages))
+        ok("block count matches the reported stats", meta["stats"]["blocks"] == len(blocks), f'{meta["stats"]["blocks"]} vs {len(blocks)}')
 
 
 def term_candidate_unit() -> None:

@@ -77,22 +77,24 @@ import { sx } from '../utils.js'
 
       React.useEffect(() => {
         let cancelled = false
-        let timer
         const tick = async () => {
           if (cancelled) return
           await reload()
-          if (cancelled) return
-          setStatus((current) => {
-            if (current.status === 'building') timer = setTimeout(tick, 1200)
-            return current
-          })
         }
         void tick()
-        return () => {
-          cancelled = true
-          clearTimeout(timer)
-        }
+        return () => { cancelled = true }
       }, [reload])
+
+      // Poll while a KB build is running — including one started by the 重建 button
+      // in this already-open panel. The old loop only rescheduled itself when the
+      // status it had just read was `building`; a panel opened on a ready KB had
+      // stopped polling, so clicking 重建 left it showing "building" forever and
+      // the finished stats / kbId never refreshed.
+      React.useEffect(() => {
+        if (status === undefined || status === null || status.status !== 'building') return undefined
+        const timer = setTimeout(() => { void reload() }, 1200)
+        return () => clearTimeout(timer)
+      }, [status, reload])
 
       const build = async (force) => {
         if (!address) return
@@ -184,7 +186,7 @@ import { sx } from '../utils.js'
             )
             : null,
           h('div', { style: { display: 'flex', gap: 4 } },
-            h(Btn, { onClick: () => { void build(true) }, disabled: busy }, '\u91cd\u5efa'),
+            h(Btn, { onClick: () => { void build(true) }, disabled: busy || semanticBusy }, '\u91cd\u5efa'),
           ),
           h('div', { style: { fontSize: 11, lineHeight: '17px', borderTop: '1px solid var(--dsw-alias-border-l1, rgba(127,127,127,.25))', paddingTop: 6 } },
             h('div', { style: S.muted }, '\u8bed\u4e49\u7d22\u5f15\uff08\u53ef\u9009\uff1a\u7528\u4e8e\u540c\u4e49\u6539\u5199\u4e0e\u8de8\u8bed\u8a00\u53ec\u56de\uff0c\u4e0e\u5173\u952e\u8bcd\u68c0\u7d22 RRF \u878d\u5408\uff09'),
@@ -214,7 +216,7 @@ import { sx } from '../utils.js'
               ? '\u4e0a\u6b21\u5efa\u5e93\u5931\u8d25' + (status.error ? '\uff1a' + status.error : '')
               : '\u8fd9\u4e2a\u6587\u6863\u8fd8\u6ca1\u6709\u77e5\u8bc6\u5e93'),
           h('div', { style: { display: 'flex', gap: 4 } },
-            h(Btn, { onClick: () => { void build(false) }, disabled: busy || !address }, busy ? '\u5efa\u5e93\u4e2d\u2026' : '\u4e3a\u5f53\u524d\u6587\u6863\u5efa\u5e93'),
+            h(Btn, { onClick: () => { void build(false) }, disabled: busy || semanticBusy || !address }, busy ? '\u5efa\u5e93\u4e2d\u2026' : '\u4e3a\u5f53\u524d\u6587\u6863\u5efa\u5e93'),
           ),
           h('div', { style: S.muted }, '\u5efa\u5e93\u4f1a\u81ea\u52a8\u8bc6\u522b\u8fd9\u4efd\u6807\u51c6\u7684\u6761\u6b3e\u53f7\u3001\u56fe\u8868\u6807\u6ce8\u3001\u4e49\u52a1\u8bcd\u4e0e\u672f\u8bed\u7ae0\uff0c\u4e0d\u9650\u5b9a\u4e8e\u67d0\u4e00\u4e2a\u6807\u51c6\u3002'),
         )
@@ -241,7 +243,7 @@ import { sx } from '../utils.js'
           h('button', {
             type: 'button',
             title: '\u5220\u9664\u77e5\u8bc6\u5e93',
-            disabled: busy,
+            disabled: busy || semanticBusy,
             onClick: () => setPendingDelete(pendingDelete === item.kbId ? undefined : item.kbId),
             style: { border: 'none', background: 'transparent', color: 'inherit', cursor: 'pointer', fontSize: 11 },
           }, '\u2715'),

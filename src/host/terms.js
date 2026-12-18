@@ -155,15 +155,20 @@ export class TermsService {
     const cached = this.cache.get(cacheDir)
     if (cached !== undefined) return cached
     let entries = []
+    let fileExists = false
     try {
       entries = parseTerms(await readFile(this.pathOf(cacheDir), 'utf8'))
+      fileExists = true
     } catch {
       entries = []
     }
-    if (entries.length === 0) {
+    if (entries.length === 0 && !fileExists) {
       // The KB contributes two lists: the document's own glossary chapter and the
       // prose-defined terms the builder extracted (`terms-auto.tsv`). Both are
       // candidates — nothing is applied to translations until reviewed.
+      // Seeding only happens when the term file does not exist yet: an existing but
+      // empty file means the reviewer deleted every term on purpose and must not
+      // be silently resurrected on the next process start.
       const seeded = dedupeEntries([...(await this.seedFromKb(cacheDir)), ...(await this.seedAutoTerms(cacheDir))])
       if (seeded.length > 0) {
         entries = seeded

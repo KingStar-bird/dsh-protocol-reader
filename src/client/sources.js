@@ -141,7 +141,7 @@ import { report } from './diagnostics.js'
           const blob = await response.blob()
           return { url: URL.createObjectURL(blob), bytes: blob.size }
         },
-        async search(query, limit, options = {}) {
+        async search(query, limit, options = {}, signal) {
           return await api.get('/api/search', {
             address: address,
             q: query,
@@ -149,7 +149,7 @@ import { report } from './diagnostics.js'
             case: options.caseSensitive ? 1 : 0,
             regex: options.regex ? 1 : 0,
             word: options.wholeWord ? 1 : 0,
-          }, undefined)
+          }, signal)
         },
         dispose() {},
       }
@@ -195,7 +195,7 @@ import { report } from './diagnostics.js'
         async pageImage(page, dpi) {
           return await document.render(page, dpi)
         },
-        async search(query, limit, options = {}) {
+        async search(query, limit, options = {}, signal) {
           // The Host cannot index a document it never parsed, so the search walks
           // the pages here. It searches the page's words joined by spaces — the
           // same text the Host indexes — so the offsets it returns can be turned
@@ -217,7 +217,11 @@ import { report } from './diagnostics.js'
           const hits = []
           let count = 0
           for (let page = 1; page <= total; page += 1) {
+            // A browser-mode scan of a 2,000-page PDF takes seconds; stop as soon as
+            // the query changed or the panel was closed.
+            if (signal !== undefined && signal.aborted) throw Object.assign(new Error('search aborted'), { name: 'AbortError' })
             const model = await document.model(page)
+            if (signal !== undefined && signal.aborted) throw Object.assign(new Error('search aborted'), { name: 'AbortError' })
             const words = Array.isArray(model.words) ? model.words : []
             const text = words.map(word => word.t).join(' ')
             if (text === '') continue

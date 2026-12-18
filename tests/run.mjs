@@ -31,6 +31,7 @@ import { runNotesExport } from './notes-export.test.mjs'
 import { runTranslationJobs } from './translation-jobs.test.mjs'
 import { runTranslationMemory } from './translation-memory.test.mjs'
 import { runRenderServer } from './render-server.test.mjs'
+import { runDocCache } from './doc-cache.test.mjs'
 import { runUtils } from './utils.test.mjs'
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
@@ -167,6 +168,7 @@ async function main() {
     { name: 'notes export', run: runNotesExport },
     { name: 'translation memory', run: runTranslationMemory },
     { name: 'translation job scheduling', run: runTranslationJobs },
+    { name: 'document cache lifecycle', run: runDocCache },
     { name: 'HTTP API', run: runApi },
   ])
 

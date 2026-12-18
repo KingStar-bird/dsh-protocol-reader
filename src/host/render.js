@@ -303,6 +303,24 @@ export class RenderPool {
     }
   }
 
+  /**
+   * Stop and forget the session for one cache directory.
+   *
+   * A document rebuilt in place must not be rendered by the old process, which
+   * still has the previous file open under the same cacheDir.
+   * @param cacheDir - document cache directory.
+   */
+  async drop(cacheDir) {
+    const session = this.sessions.get(cacheDir)
+    if (session === undefined) return
+    this.sessions.delete(cacheDir)
+    try {
+      await session.stop()
+    } catch {
+      // Already gone.
+    }
+  }
+
   /** Stop every session (plugin dispose, or a hard reset). */
   async dispose() {
     const sessions = [...this.sessions.values()]

@@ -351,6 +351,8 @@ export function createRouter(service, options) {
           lang,
           blocks: selected,
           address: target,
+          // Never join a job that is already running: it has passed these blocks.
+          retry: true,
         })
         sendJson(res, 200, {
           ok: true,

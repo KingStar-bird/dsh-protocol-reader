@@ -241,9 +241,35 @@ def read_clauses(kb_dir: Path) -> list[dict]:
 
 
 def source_hash(clauses: list[dict]) -> str:
-    """Fingerprint of the embedded row set; a KB rebuild changes it."""
-    payload = "\n".join(f"{row.get('blockId') or ''}:{len(str(row.get('quote') or '').strip())}" for row in clauses)
-    return hashlib.sha1(payload.encode("utf-8")).hexdigest()[:16]
+    """Fingerprint of the embedded row set (ids AND full text); any edit invalidates.
+
+    Hashing only `blockId:length` missed a same-length edit ("shall" -> "must") in a
+    rebuilt KB, leaving vectors for the old wording marked as current.
+    """
+    digest = hashlib.sha1()
+    for row in clauses:
+        digest.update((str(row.get("blockId") or "") + "\0" + str(row.get("quote") or "").strip() + "\0").encode("utf-8"))
+    return digest.hexdigest()[:16]
+
+
+def model_stamp(model_dir: Path) -> str:
+    """Identity of the embedding model files: name plus tokenizer/ONNX size and mtime.
+
+    A different same-dimension model (or replaced model files) must not be dotted
+    against vectors it did not produce; the index records this stamp and status
+    reports `stale` when it no longer matches.
+    """
+    files = find_model_files(model_dir)
+    if files is None:
+        return ""
+    parts = [model_dir.name]
+    for path in files:
+        try:
+            info = path.stat()
+            parts.append(f"{path.name}:{info.st_size}:{int(info.st_mtime * 1000)}")
+        except OSError:
+            return ""
+    return hashlib.sha1("|".join(parts).encode("utf-8")).hexdigest()[:16]
 
 
 def build(kb_dir: Path, model_dir: Path, force: bool) -> int:
@@ -252,7 +278,7 @@ def build(kb_dir: Path, model_dir: Path, force: bool) -> int:
     if not clauses:
         return die(f"no clauses.jsonl rows under {kb_dir}; build the knowledge base first", "no-clauses")
     if not force and (kb_dir / ARTIFACT).is_file():
-        existing = status(kb_dir)
+        existing = status(kb_dir, model_dir)
         if existing.get("available") and not existing.get("stale"):
             log({"event": "reused", **existing})
             return 0
@@ -294,6 +320,7 @@ def build(kb_dir: Path, model_dir: Path, force: bool) -> int:
             "dim": str(embedder.dim),
             "clauses": str(len(clauses)),
             "sourceHash": source_hash(clauses),
+            "modelStamp": model_stamp(model_dir),
             "builtAt": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
             "buildMs": str(int((time.time() - started) * 1000)),
         }
@@ -307,7 +334,7 @@ def build(kb_dir: Path, model_dir: Path, force: bool) -> int:
     return 0
 
 
-def status(kb_dir: Path) -> dict:
+def status(kb_dir: Path, model_dir: Path | None = None) -> dict:
     path = kb_dir / ARTIFACT
     if not path.is_file():
         return {"available": False}
@@ -324,7 +351,13 @@ def status(kb_dir: Path) -> dict:
     stored = meta.get("sourceHash") or ""
     # An index written before fingerprints existed has no hash: count it stale so
     # it is rebuilt once with the current filtering rules.
-    stale = bool(current and stored != current)
+    source_changed = bool(current and stored != current)
+    current_model = model_stamp(model_dir) if model_dir is not None else ""
+    stored_model = meta.get("modelStamp") or ""
+    # Different model (or replaced model files) with the same output dimension:
+    # vectors from the old model must not be queried with the new model's encoder.
+    # An index without a model stamp predates this check and is rebuilt once.
+    model_changed = bool(current_model and stored_model != current_model)
     return {
         "available": count > 0,
         "version": int(meta.get("version") or 0),
@@ -334,7 +367,9 @@ def status(kb_dir: Path) -> dict:
         "builtAt": meta.get("builtAt") or "",
         "buildMs": int(meta.get("buildMs") or 0),
         "bytes": path.stat().st_size,
-        "stale": stale,
+        "stale": source_changed or model_changed,
+        "sourceChanged": source_changed,
+        "modelChanged": model_changed,
     }
 
 
@@ -366,6 +401,7 @@ def main(argv: list[str] | None = None) -> int:
     encode.add_argument("--model", default=None)
     status_cmd = sub.add_parser("status")
     status_cmd.add_argument("kbdir")
+    status_cmd.add_argument("--model", default=None)
     args = parser.parse_args(argv)
     model_dir = Path(args.model) if getattr(args, "model", None) else default_model_dir()
     if args.cmd == "build":
@@ -373,7 +409,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "encode":
         return encode_command(model_dir)
     if args.cmd == "status":
-        print(json.dumps(status(Path(args.kbdir)), ensure_ascii=False))
+        print(json.dumps(status(Path(args.kbdir), model_dir), ensure_ascii=False))
         return 0
     return 2
 

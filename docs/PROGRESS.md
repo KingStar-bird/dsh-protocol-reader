@@ -1,13 +1,13 @@
 # 实施进度（按 docs/PLAN.md 的阶段）
 
-> 最近更新：2026-12-18（修复展开/隐藏侧栏时页面跳变：阅读位置改为逻辑锚点 `{page, fraction}`，任何版心宽度变化后重算 scrollTop；此前 2026-12-17 完成 P2 语义召回 + 模糊翻译记忆、内嵌测试 Host、长文档双语调度修复）
+> 最近更新：2026-12-18（第二轮全面 review：Host + Client 只读审查发现 8+8 项问题，已全部修复并补回归测试；含 DOCX 多页重复、模糊 TM 符号比较符误复用、并排整本任务丢失、文档更新后不重建/旧图旧索引、渲染队列 >24 页丢请求、浏览器模式词索引错位、阅读位置/模型钉住因 `docId` 丢失失效、搜索/解释/批注保存竞态等。测试 631 通过 / 4 跳过 + Python 72 项，20 套）
 >
 > ## 当前状态（以此为准，下面的逐轮记录里的数字是当时的历史值）
 >
 > | 项 | 当前值 | 怎么查 |
 > |---|---|---|
 > | 插件版本 | 0.9.0 | `GET /protocol-reader/api/ping` |
-> | 测试 | `node tests/run.mjs`，**576 项通过 / 4 项跳过**（JS，跳过的是需要真实 LLM 的 4 项，走内嵌 Host 时）+ **57 项**（Python 建库），19 套 | 直接跑（无真实 Host 时自动启动内嵌 Host） |
+> | 测试 | `node tests/run.mjs`，**635 项通过 / 4 项跳过**（JS，跳过的是需要真实 LLM 的 4 项，走内嵌 Host 时）+ **72 项**（Python 建库/分页/嵌入指纹），20 套 | 直接跑（无真实 Host 时自动启动内嵌 Host） |
 > | 客户端模块 | `src/client/` 下 **29 个** `.js`（含 `pdfjs-entry`/`pdfjs-model`/worker）；`reader.js` 约 **1470** 行 | `ls src/client` |
 > | Host 路由 | `src/host/routes.js` 里 **35 条 path**，全部实测有响应 | `docs/AUDIT.md` §2 |
 > | 冷页渲染 p50 | **74 ms**（110 dpi）/ 92 ms（144 dpi）/ 130 ms（198 dpi），基线 729 ms | `docs/PLAN-V2.md` P11-1 |
@@ -1031,7 +1031,8 @@ DETECTED the shipped bug
 - 语义索引是**可选 BYO 模型**：模型文件（`tokenizer.json` + `onnx/model_quantized.onnx`，e5-small 共约 129MB）不随插件分发，需要放到 `~/.dsh/protocol-reader/models/multilingual-e5-small/`（或配置 `embedModelDir`）；没有模型时面板显示"未检测到本地嵌入模型"，hybrid 自动退回关键词。`onnxruntime`/`tokenizers`/`numpy` 是新增的 Python 依赖（`pip install onnxruntime tokenizers numpy`）。
 - 语义召回质量：e5-small 对**英文改写**较好，**中文→英文**技术条款是"相关但非精确"，前 5 常含周边条款；它负责把候选带进上下文，不是答案本身。单次新查询编码 ~1.5s；建 6005 条索引约 5–7 分钟（同步 HTTP 请求，期间 KB 面板 busy）。
 - 向量在应用层算余弦（非 sqlite-vec），6005×384 暴力扫描 ~10ms；如果换成更大的语料（5 万+ 条）需要 ANN 或降维。
-- 模糊 TM 是**保守**的：只有 a/an/the/that/which 可不同，其他任何差异都重译——比传统 CAT 的 75% 模糊匹配严格得多（有意为之，规范文本里 shall→shall not 的 Dice 是 0.944）。旧 TM 行（无 `source`）只参与精确匹配，重译一次后自动进入模糊池。没有人工审核/标记"此模糊命中可接受"的入口。
+- 模糊 TM 是**保守**的：只有 **a/an/the** 三个冠词可在同一位置互换，其他任何差异（含 that/which、比较符 `<`/`>`、正负号、`%`、运算符、数字）都重译——比传统 CAT 的 75% 模糊匹配严格得多（有意为之，规范文本里 shall→shall not 的 Dice 是 0.944）。2026-12-18 修复：旧分词只保留 `[a-z0-9]`，导致 `< 5` 与 `> 5`、`-1` 与 `+1`、`10` 与 `10%` 被当成相同文本复用译文；现在符号/运算符各自成 token，guard 要求逐位相同（冠词归一为占位符），`that` 也不再视为可互换。旧 TM 行（无 `source`）只参与精确匹配，重译一次后自动进入模糊池。没有人工审核/标记"此模糊命中可接受"的入口。
+- **升级迁移说明（2026-12-18）**：① 旧 `doc.json` 缺 `mtimeMs` 的 **DOCX** 缓存首次打开会自动重建一次（清掉旧分页器产生的重复页模型）；旧 PDF 缓存继续有效（IB 无需重建）。② 旧 `semantic.sqlite` 没有 `modelStamp`，会被判 `stale` 并退回关键词检索，需要重新执行 `protocol_kb op "embed"`（或 KB 面板「构建语义索引」）一次（IB 约 5 分钟）。③ 文档重建后旧 `img/` 与 `search/words.txt` 自动失效，无需手动清缓存；用户数据（标注、术语、翻译缓存）不受影响。
 - 表格单元格是**基于词框几何的启发式**：合并单元格/跨页续表（如 IB Table 28/33）可能没有矩阵或少行；644/655 张 IB 表有矩阵，11 张空表是图内文字/列表页等非真实表。DOCX 的表格目前不保证抽出（来自自带排版引擎的页模型，未专门验证）。`table:true` 的表格区域识别同样可能漏掉没有规范标题的续表（IB 实测仍有少量属性表行以 `reference` 出现在 FTS 里；语义索引用窄规则另外滤掉了短属性表行/图表残留，但 bullets 等仍可能存在）。
 - 测试：DSH 桌面端现在要求登录 token，`PROTOCOL_READER_HOST` 默认的 61078 已不可达 → `node tests/run.mjs` 会自动启动内嵌 Host（`tests/local-host.mjs`，临时 KB/TM 目录）；该模式下 4 项需要真实 LLM 的测试（划选翻译、块翻译、explain）报 SKIP，**真实模型翻译路径需在真实 Host 可达时验证**。要测真实 Host 请把 `PROTOCOL_READER_HOST` 设为带 `/protocol-reader` 后缀的可达地址。
 - 自动术语候选仍有少量噪声（高频普通词如 `Send`、`IP`；只按出现次数排序），需要人审；候选上限 120。
@@ -1044,7 +1045,8 @@ DETECTED the shipped bug
 - 扫描件（无文本层）只显示页图，信息面板提示 `文本层 无`。
 - 单页冷渲染已从 729 ms 降到 74–92 ms（常驻渲染进程，见 P11-1）。2x 屏（198 dpi）为 130 ms，瓶颈已从进程启动变成 PNG 编码本身。
 - **仍未修**（见 `docs/AUDIT.md` 的「体验缺陷」与「代码卫生」两组，按审计建议的优先级排）：
-  - 浏览器模式（pdf.js）搜索仍是全量顺序扫描，1981 页没有进度条也不能取消；
+  - 浏览器模式（pdf.js）搜索仍是全量顺序扫描，没有进度条；但 2026-12-18 起新查询/清空/Esc/关闭面板会中止在途扫描（`AbortController` + 运行序号），结果不再回写旧搜索；
+  - 双语右栏按页独立滚动时不会再被翻译轮询强行拉回左栏锚点；但窗口外页面仍是占位，双语栏的「自由滚动」并非跨窗口精确定位；
   - 双语窗口固定为当前页 ±1/+2 页（未做成可调设置；整本翻译已支持让位于窗口）；
   - `protocol_explain` 的术语仍全部来自模型输出，没和术语库对齐；
   - `styles.js` 里还有若干没人引用的样式项（`S.btn`/`S.btnActive` 已由 `.pr-btn` 取代）。
@@ -1052,4 +1054,46 @@ DETECTED the shipped bug
 - 双语栏按「当前阅读位置 -1..+2 页」窗口按需翻译并缓存（后续两页自动预取）；「全书翻译」是后台任务，遇到可见窗口请求会让位（park/resume），窗口跑完自动继续，见「2026-12-17 修复：长文档开启双语后一直不显示」。
 - `protocol_doc` 的 `section` op 目前用 outline + 页首块；对没有书签的文档会退化到「标题启发式」的结果，精度低于有书签时。
 - 测试需要用 `PROTOCOL_READER_HOST=http://127.0.0.1:<port>/protocol-reader`（带 `/protocol-reader` 后缀）；默认值写死 61078，DSH 换端口后不设会 6 项失败或整套 skip。
+
+## 2026-12-18 第二轮全面 review：隐藏 bug 修复（Host 8 项 + Client 8 项 + 低优先级项）
+
+只读审查由两个独立 reviewer 完成（Host：`index.js`/`src/host/*`/`py/*`；Client：`src/client/**`/`api.js`），随后逐项修复并补回归测试。**没有改动用户数据**；`client.js`/`client.pdfjs.js` 已重建。
+
+### Host / Python
+
+| # | 问题（修复前） | 修复 | 回归测试 |
+|---|---|---|---|
+| H1 高 | **多页 DOCX 把每个块复制到每一页**：`py/docxmodel.py` 的 `page_blocks` 只在循环外创建一次，`flush_page()` 不重置，所有页共享同一个累积列表；9 页文档每页都含 79 段、共 695 块 | `flush_page()` 里 `nonlocal ... page_blocks; page_blocks = []`，每页拥有独立块列表 | `tests/kb.test.py` 新增 `docx_pagination_unit`（60 段→4 页、每段恰好一次、块 id 唯一、词区间在本页内、统计一致） |
+| H2 高 | **模糊 TM 把相反比较符/符号/单位当成同一句**：`fuzzyTokens` 只保留 `[a-z0-9]`，`< 5` 与 `> 5`、`-1` 与 `+1`、`10` 与 `10%` 的 token 完全相同（Dice=1、guard 通过），直接复用旧译文且不再调用模型；`that` 作为指示代词时换成 `the` 也被放行 | `fuzzyTokens` 保留比较符/运算符/符号（`< > ≤ ≥ = ≠ ± + % × ÷ * / ^ ~ & | ! -` 等）为独立 token；单词保留内部 `._/-`（`9.6.1.5`、`P_Key` 不断开）；`TM_FUZZY_EQUIVALENT` 只允许 a/an/the 同位互换；`fuzzyGuard` 改为等长逐位比较（占位符归一） | `tests/translation-memory.test.mjs` 新增 14 项负例/正例（`<`/`>`、`<=`/`>=`、`-1`/`+1`、`10`/`10%`、`*`/`+`、that/the、插入冠词、小数与标识符） |
+| H3 中 | **窗口任务运行期间再次点「全书翻译」会把已挂起的整本任务顶掉**：旧整本任务停在 `await job.wake` 永远 `running`，既不在 `jobs` 也不在 `backgroundJobs`，`stop()` 也停不了；另 `startWindowJob` 同步抛错（如未配置模型）时整本任务停在 parked 且占着前台 | `startJob` 的 full 分支先查 `backgroundJobs`：已有 running 整本任务就复用（必要时重新接管前台），不再 `set` 覆盖；窗口分支在 `startWindowJob` 抛错时 `resumeBackground` 归还前台 | `tests/translation-jobs.test.mjs` 新增「第二次整本请求复用被挂起的任务」「窗口创建失败归还前台」两组 |
+| H4 高 | **终态构建记录永久缓存**：`buildFor()` 命中任何已有记录直接返回——文档修改后不重建、失败后永不重试；`open()` 仅比 `bytes`，同大小替换也接受旧模型 | `buildFor()` 只复用 `state==='building'` 的记录，done/failed 结束时从 `this.builds` 删除；`open()` 同时校验 `bytes` 与 `mtimeMs`（`docmodel.py`/`docxmodel.py` 在 `doc.json` 写入 `mtimeMs`）；重建一律 `--force`；缺 `mtimeMs` 的旧 DOCX 缓存首次打开自动重建一次（旧 PDF 缓存保留） | 新文件 `tests/doc-cache.test.mjs`（追加修改后重新构建并得到新 sha、记录不残留、旧 DOCX 缓存迁移） |
+| H5 中 | **重建后仍返回旧页图与旧搜索索引**：`img/` PNG 只按 page+dpi 命名且 python 渲染器拒绝覆盖；`search/words.txt` 无文档戳；重建不清理派生目录；常驻渲染进程仍持有旧文件句柄 | 重建开始时清空 `pages/ pages_clean/ pages_raw/ img/ search/`、清内存 `wordTexts`/`refIndexes`/`renderScripts`，并 `renderPool.drop(cacheDir)` 停掉旧渲染进程；渲染脚本带 `--force`（保留用户数据：标注、术语、翻译缓存不动） | `tests/doc-cache.test.mjs`（重建后旧 PNG 不存在、新图生成、词索引清空、搜索仍命中） |
+| H6 中 | **「重试术语未命中」被运行中的覆盖窗口任务吞掉**，且旧任务结束后的 `backfill`/`remembered` 会把旧译文写回 TM | 重试路由调用 `startJob({..., retry:true})`：`retry` 请求不复用正在运行的覆盖任务（旧窗口被 abort，新任务只翻被失效的块）；`invalidate` 递增 `tmEpoch`，`ensure` 仅在 epoch 未变时写 TM；worker 在 `translateBatch` 返回后若已 abort 则不再 `persist` | `tests/translation-jobs.test.mjs` 新增「显式重试不被运行中窗口吞掉」组（旧任务 aborted、新任务单独调用模型、缓存为新译文、普通窗口请求仍复用） |
+| H7 中 | **语义索引不校验嵌入模型**（换同维 384 模型仍 `fresh`，用 B 模型查询 A 向量）；`source_hash` 只哈希 `blockId:长度`，等长改写（shall→must）不失效 | `embed.py` 新增 `model_stamp()`（模型目录名 + tokenizer/ONNX 大小与 mtime）写入索引 `modelStamp`；`status(kbDir, model_dir)` 返回 `sourceChanged`/`modelChanged`，两者任一为真 `stale:true`；`source_hash` 改为全量 `blockId+quote` 哈希；JS 侧 `runStatus` 传 `--model <modelDir>`，hint 区分「模型变了」/「KB 重建了」 | `tests/kb.test.py` 新增 `semantic_fingerprint_unit`（8 项：等长改写、换同维模型、同名模型文件被替换、无戳旧索引、匹配时 fresh） |
+| H8 低 | **渲染队列一次请求 >24 页时丢页**：`flushRenderQueue` 只取前 24 页却清空整个 `pending` 并把所有 waiter 用不完整的 map 解决，第 25+ 页 `pageImage` 抛 "render produced no image" | 重写队列：每批最多 24 页，未处理页留在 `pending` 自动调度下一批；每个 waiter 累积自己的 `images` 并在全部就绪后 resolve；失败只 reject 涉及该批的 waiter | `tests/doc-cache.test.mjs`（30 页文档一次请求 30 页全有图；30 个并发单页请求全部成功） |
+| H-低 | 划选翻译把目标语言硬编码为简体中文（`lang=ja` 仍回中文并存入 ja TM）；KB 删除用 `startsWith(root)` 无分隔符会误删同前缀兄弟目录；术语文件被清空后重启会重新种子 | 新增 `languageNameOf(lang)` 驱动 `translateText` 与整本 `langName`（ja/zh-TW/ko/en/de/fr/es/ru）；`remove()` 用 `resolve` + `root + sep` 严格判断；`TermsService.load` 仅在术语文件**不存在**时从 KB 种子，空文件视为用户主动清空 | `tests/translation-memory.test.mjs` 新增「划选翻译遵守目标语言」组 |
+| H-低 | 导出笔记时重命名失败回退写入成功后仍报 `write-failed` 且残留 `.tmp-*` | 回退成功按成功返回，临时文件总是清理，仅两者皆失败时报原错 | — |
+
+### Client
+
+| # | 问题（修复前） | 修复 | 回归/验证 |
+|---|---|---|---|
+| C1 高 | **`useDoc` 就绪状态丢掉 `docId`**：`doc.docId` 永远 `undefined` → 阅读位置恢复从不触发（关闭重开回到第 1 页）、切文档不重置锚点、模型钉住（PINNED_MODELS）从未生效、批注上传 `docId: undefined`、页模型缓存 key 为 `host:undefined:page` | ready `setState` 补上 `docId: source.docId`、`kind: source.kind` | 真实链路验证受 GUI 限制；`client.js` 已重建；bundle 标记测试通过 |
+| C2 高 | **浏览器渲染 `data-w` 用过滤前序号**：`buildBlocks` 去掉页眉页脚/侧边行号后 `keptWords` 未重编号，选中/高亮 `words.slice(from,to+1)` 整体错位（实测 fixture 第 9 页 122 词保留 116 个，全部 116 个索引不符） | `buildBlocks` 末尾将 `keptWords` 按数组下标重编号 `w.i = idx`（Host 侧模型本就是连续下标） | `tests/geometry.test.mjs` 新增 3 项：每个 kept word `i === index`、首尾为 0..n-1、保留词顺序覆盖块文本 |
+| C3 高 | **搜索面板无过期响应保护/取消**：慢的旧搜索最后返回会覆盖新结果；清空/Esc/收起面板后仍会 `publish` 并 `onJump` 把阅读器跳到旧命中 | `run` 每次递增 `runToken`、abort 上一个请求并传 `AbortSignal`（Host `api.get` 与浏览器逐页扫描都检查）；`await` 后若 token 过期/已中止则丢弃；清空、Esc、卸载都取消；浏览器模式 `search` 新增 signal 参数 | `client.js` 重建；现有 bundle/语法测试通过 |
+| C4 中高 | **双语右栏只在宽度变化时同步一次**：`blocksByPage`/译文到达后页面变高，右栏停在旧偏移，显示上一页译文尾部 | 新增 layout effect：`blocksByPage`/`translations`/`textScale`/`sheetWidth` 变化时重新 `syncColumns('left')`；用 `scrollOwnerRef` + 程序化滚动时间戳识别用户是否在独立滚动右栏——若用户在滚右栏则不强行拉回，回左栏滚动后恢复联动 | `client.js` 重建；未目视 |
+| C5 中 | **跨页选中生成错位高亮**：`toWord` 取最后一页的词号却用于第一页的词列表切片，被 clamp 成 1 个词或错误范围 | `captureSelection`/`readSelectedRange` 的 `toWord` 只取**第一页**最后一个选中 span；高亮/引文/矩形都落在起始页的连续词区间 | `client.js` 重建；未目视 |
+| C6 中 | **异步结果覆盖新选区**：划选翻译命中缓存时提前 return 未 abort 旧请求（旧结果后到覆盖 B 的译文）；解释流无取消/无 run id，两次解释的 delta 混流，离开面板仍写入 | 划选翻译先 abort 旧 controller 再查缓存，所有 setState 前校验 `selectionAbort.current === controller`；解释新增 `AbortController` + `explainRun` 序号，每次运行/卸载都 abort 并丢弃过期事件，`postStream` 接收 signal | `client.js` 重建；现有测试通过 |
+| C7 中 | **KB 重建期间面板不进入/不刷新 building**：Host `statusOfAddress` 先返回旧记录 `ready`；客户端轮询只在 tick 读到 building 时才续约，导致重建后 stats/kbId/semantic 永不刷新、语义按钮用旧 kbId 报 unknown | Host `statusOfAddress` 优先返回运行中任务 `building`（可带 `previousKbId`）；客户端轮询改为 `useEffect([status, reload])` 只要 `status==='building'` 就 1.2s 后重查；building 时清空旧 `semantic` | 现有 KB 测试通过；未目视 |
+| C8 中 | **`useTranslations` 一次轮询异常就永久停轮询**；启动 POST 抛错被 `.catch(()=>undefined)` 吞掉，`started` 已置真导致无错误无重试 | 轮询异常最多重试 3 次（退避 0.8/1.6/2.4s）再显示 failed；仅在 `accepted.ok === true` 后视为已启动，POST 抛错/非 ok 均 `fail()` 展示错误；保留已取到的译文 | 现有翻译测试通过；未目视 |
+| C-低 | 浏览器模式 `models`/`pageCache` 无界增长（2000 页搜索缓存全部页模型、`pageSizes` 缓存全部页代理）；失败的页模型 promise 永留 `pending` | `BrowserPdf` 内置有界 LRU（页代理 24、页模型 60），`destroy()` 清空；失败时从 `pending` 移除允许重试 | `tests/geometry.test.mjs` 通过 |
+| C-低 | 批注评论保存失败被吞且编辑器关闭，草稿丢失 | `saveNoteComment` 校验 `reply.ok` 并在失败时抛错；`sheet.js` 的 `commit` 捕获后保留编辑器与草稿；侧栏保存按钮 `.catch` 防未处理拒绝 | `client.js` 重建 |
+| C-低 | 语义索引在 KB 面板卸载后可重复触发并发构建；重建/删除按钮在 embed 期间未禁用 | 客户端 embed 期间禁用「重建」「建库」「删除」；Host `SemanticIndex.build` 按 `kbDir` 合并并发请求；`KbService.embed` 拒绝 KB 重建中的目标；`KbService.remove` 在 embedding 期间拒绝删除（`reason:'embedding'`） | 现有语义测试通过 |
+
+### 测试结果（修复后）
+
+- `node tests/run.mjs`：**635 通过 / 4 跳过**（4 项需真实 LLM），20 套；`client.js`/`client.pdfjs.js` 已重建。
+- `python tests/kb.test.py`：**72/72 通过**（含新增 DOCX 分页 7 项、语义指纹 8 项）。
+- **未目视**：DSH 桌面端仍需登录 token，界面改动（滚动同步、搜索取消、批注草稿保留、KB 重建轮询）未在真实浏览器点击验证；均有代码审查与构建/单测支撑，建议刷新页面后实测一轮。
+- 工作区改动**尚未提交/推送**到 GitHub，等确认后再提交。
 

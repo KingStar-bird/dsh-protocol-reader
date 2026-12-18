@@ -27,9 +27,11 @@ const STATUS_TTL_MS = 8000
  * Run `py/embed.py status <kbDir>` and return the parsed JSON object.
  * @returns the status object, or undefined when the output was unreadable.
  */
-function runStatus(python, script, kbDir) {
+function runStatus(python, script, kbDir, modelDir) {
   return new Promise((resolve) => {
-    const child = spawn(python, [script, 'status', kbDir], { windowsHide: true })
+    const args = [script, 'status', kbDir]
+    if (typeof modelDir === 'string' && modelDir !== '') args.push('--model', modelDir)
+    const child = spawn(python, args, { windowsHide: true })
     let stdout = ''
     const timer = setTimeout(() => { try { child.kill() } catch { /* ignore */ } }, 15000)
     child.stdout.setEncoding('utf8')
@@ -132,6 +134,8 @@ export class SemanticIndex {
     this.queryCache = new Map()
     /** kbDir -> `{ at, stamp, value }` status cache (see `status`). */
     this.statusCache = new Map()
+    /** kbDir -> in-flight build promise, so concurrent requests share one run. */
+    this.building = new Map()
   }
 
   /** Whether the model files are present on disk. */
@@ -160,7 +164,7 @@ export class SemanticIndex {
       if (cached !== undefined && cached.stamp === stamp && Date.now() - cached.at < STATUS_TTL_MS) {
         return { ...cached.value, modelPresent }
       }
-      const raw = await runStatus(this.python, this.script, kbDir)
+      const raw = await runStatus(this.python, this.script, kbDir, this.modelDir)
       const parsed = raw === undefined ? { available: false, error: 'status-unreadable' } : raw
       this.statusCache.set(kbDir, { at: Date.now(), stamp, value: parsed })
       return { ...parsed, modelPresent }
@@ -175,24 +179,36 @@ export class SemanticIndex {
    * @returns `{ ok, clauses, dim, ms, bytes }` or throws with a readable message.
    */
   async build(kbDir) {
-    if (!this.modelPresent()) {
-      throw Object.assign(
-        new Error(`semantic model not installed at ${this.modelDir} (expected tokenizer.json + onnx/model_quantized.onnx); see docs/PROTOCOL-READER.md`),
-        { code: 'model-missing' })
-    }
-    const { events } = await runEvents({
-      python: this.python,
-      script: this.script,
-      args: ['build', kbDir, '--model', this.modelDir, '--force'],
-      timeoutMs: 30 * 60 * 1000,
+    // One build per KB directory at a time. The Client's "busy" flag is local to
+    // the mounted panel: leaving and re-entering the panel allowed a second click
+    // to start another full embedding process over the same index simultaneously.
+    const running = this.building.get(kbDir)
+    if (running !== undefined) return await running
+    const task = (async () => {
+      if (!this.modelPresent()) {
+        throw Object.assign(
+          new Error(`semantic model not installed at ${this.modelDir} (expected tokenizer.json + onnx/model_quantized.onnx); see docs/PROTOCOL-READER.md`),
+          { code: 'model-missing' })
+      }
+      const { events } = await runEvents({
+        python: this.python,
+        script: this.script,
+        args: ['build', kbDir, '--model', this.modelDir, '--force'],
+        timeoutMs: 30 * 60 * 1000,
+      })
+      const failed = events.find(event => event.event === 'error')
+      if (failed !== undefined) throw Object.assign(new Error(String(failed.message || 'semantic index build failed')), { code: failed.code || 'build-failed' })
+      const done = events.find(event => event.event === 'done')
+      if (done === undefined) throw new Error('semantic index build produced no result')
+      // The artifact just changed; do not serve a cached "not built / stale" answer.
+      this.statusCache.clear()
+      return { ok: true, clauses: done.clauses, dim: done.dim, ms: done.ms, bytes: done.bytes, threads: done.threads }
+    })()
+    this.building.set(kbDir, task)
+    task.catch(() => undefined).finally(() => {
+      if (this.building.get(kbDir) === task) this.building.delete(kbDir)
     })
-    const failed = events.find(event => event.event === 'error')
-    if (failed !== undefined) throw Object.assign(new Error(String(failed.message || 'semantic index build failed')), { code: failed.code || 'build-failed' })
-    const done = events.find(event => event.event === 'done')
-    if (done === undefined) throw new Error('semantic index build produced no result')
-    // The artifact just changed; do not serve a cached "not built / stale" answer.
-    this.statusCache.clear()
-    return { ok: true, clauses: done.clauses, dim: done.dim, ms: done.ms, bytes: done.bytes, threads: done.threads }
+    return await task
   }
 
   /**

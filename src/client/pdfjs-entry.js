@@ -23,6 +23,27 @@ import { analyseDocument, buildBlocks, itemToWords } from './pdfjs-model.js'
 const FALLBACK_SIZE = [612, 792]
 /** How many pages to sample when measuring document-wide conventions. */
 const ANALYSIS_SAMPLE = 40
+/**
+ * Bounded caches inside one browser-rendered document.
+ *
+ * These used to grow for every page ever touched: searching a 2,000-page PDF
+ * cached all 2,000 page models, and `pageSizes()` cached every page proxy. The
+ * client's `MODEL_CACHE` eviction could not free them because the source kept
+ * its own references. Oldest entries are dropped (simple LRU); a miss simply
+ * re-reads the page from pdf.js.
+ */
+const PAGE_CACHE_LIMIT = 24
+const MODEL_CACHE_LIMIT = 60
+/** Insert into a Map as most-recent, evicting the oldest beyond `limit`. */
+function touchBounded(map, key, value, limit) {
+  if (map.has(key)) map.delete(key)
+  map.set(key, value)
+  while (map.size > limit) {
+    const oldest = map.keys().next().value
+    if (oldest === undefined) break
+    map.delete(oldest)
+  }
+}
 
 /** Decode the inlined worker and start it from a blob URL. */
 function installWorker() {
@@ -79,12 +100,15 @@ class BrowserPdf {
     return sizes
   }
 
-  /** One pdf.js page proxy, cached. */
+  /** One pdf.js page proxy, cached (bounded LRU). */
   async page(number) {
     const cached = this.pageCache.get(number)
-    if (cached !== undefined) return cached
+    if (cached !== undefined) {
+      touchBounded(this.pageCache, number, cached, PAGE_CACHE_LIMIT)
+      return cached
+    }
     const proxy = await this.document.getPage(number)
-    this.pageCache.set(number, proxy)
+    touchBounded(this.pageCache, number, proxy, PAGE_CACHE_LIMIT)
     return proxy
   }
 
@@ -135,7 +159,10 @@ class BrowserPdf {
   /** Word/block model for one page. */
   async model(number) {
     const cached = this.models.get(number)
-    if (cached !== undefined) return cached
+    if (cached !== undefined) {
+      touchBounded(this.models, number, cached, MODEL_CACHE_LIMIT)
+      return cached
+    }
     const pending = this.pending.get(number)
     if (pending !== undefined) return pending
     const task = (async () => {
@@ -167,11 +194,16 @@ class BrowserPdf {
         droppedWords: words.length - built.keptWords.length,
         text: built.blocks.map(block => block.text).join('\n'),
       }
-      this.models.set(number, model)
+      touchBounded(this.models, number, model, MODEL_CACHE_LIMIT)
       this.pending.delete(number)
       return model
     })()
     this.pending.set(number, task)
+    // A failed page model must not stay cached as a rejected promise: drop the
+    // in-flight entry so a later retry actually tries again.
+    task.catch(() => undefined).finally(() => {
+      if (this.pending.get(number) === task) this.pending.delete(number)
+    })
     return task
   }
 
@@ -213,6 +245,9 @@ class BrowserPdf {
 
   /** Release pdf.js resources. */
   destroy() {
+    this.models.clear()
+    this.pending.clear()
+    this.pageCache.clear()
     try {
       this.document.destroy()
     } catch {

@@ -67,25 +67,69 @@ export function tmKey(text, lang, model) {
     .slice(0, 20)
 }
 
+/** Human-readable target languages for prompts, keyed by the language code used in caches/TM. */
+export const TRANSLATE_LANGUAGE_NAMES = {
+  zh: 'Simplified Chinese',
+  'zh-cn': 'Simplified Chinese',
+  'zh-hans': 'Simplified Chinese',
+  'zh-tw': 'Traditional Chinese',
+  'zh-hant': 'Traditional Chinese',
+  ja: 'Japanese',
+  ko: 'Korean',
+  en: 'English',
+  de: 'German',
+  fr: 'French',
+  es: 'Spanish',
+  ru: 'Russian',
+}
+
+/**
+ * Resolve a target-language code to the name used in prompts.
+ *
+ * Selection translation used to hardcode "Simplified Chinese" while the route
+ * accepted any `lang` and keyed caches/TM by it: `lang=ja` returned Chinese and
+ * stored it under the Japanese bucket, where it was later reused as Japanese.
+ * @param lang - language code.
+ * @returns prompt-ready language name.
+ */
+export function languageNameOf(lang) {
+  const code = String(lang === undefined || lang === null || lang === '' ? 'zh' : lang).toLowerCase()
+  if (TRANSLATE_LANGUAGE_NAMES[code] !== undefined) return TRANSLATE_LANGUAGE_NAMES[code]
+  if (code.startsWith('zh')) return 'Simplified Chinese'
+  return String(lang)
+}
+
 /** Default fuzzy-match threshold (Dice coefficient on character bigrams). */
 export const TM_FUZZY_THRESHOLD = 0.75
 /**
- * Words that may differ between two sources for a fuzzy match to be auto-reused.
+ * Articles that may occupy the same slot in two otherwise identical sentences.
  *
  * This is deliberately tiny. A fuzzy match is a *reuse of an existing
- * translation*, not a new translation: if `shall` became `shall not`, `requester`
- * became `responder`, or `packet` became `packets`, the old translation would be
- * a confident lie. Only articles and the relative pronouns `that`/`which` are
- * interchangeable without changing normative content; everything else — numbers,
- * identifiers, modal verbs, negation, glossary terms, ordinary nouns — must be
- * identical. Matches that fail this guard are not used at all (the block is sent
- * to the model); they are never shown as reusable.
+ * translation*, not a new translation: if `shall` became `shall not`,
+ * `requester` became `responder`, or `packet` became `packets`, the old
+ * translation would be a confident lie. Only the articles `a`/`an`/`the` are
+ * interchangeable, and only in the same position (the guard compares placeholder
+ * sequences, so inserting/removing an article is rejected too). `that` is NOT
+ * safe: it is just as often a demonstrative ("that timer" vs "the timer"), and
+ * `which` can be interrogative — both are treated as content words. Everything
+ * else — numbers, signs, comparators, units, identifiers, modal verbs, negation,
+ * glossary terms, ordinary nouns — must be identical. Matches that fail this
+ * guard are never reused; the block goes to the model.
  */
-export const TM_FUZZY_SAFE_WORDS = new Set(['a', 'an', 'the', 'that', 'which'])
+export const TM_FUZZY_EQUIVALENT = new Map([['a', '<article>'], ['an', '<article>'], ['the', '<article>']])
+/** The interchangeable words (`a`/`an`/`the`). Kept as a Set for callers/tests. */
+export const TM_FUZZY_SAFE_WORDS = new Set(TM_FUZZY_EQUIVALENT.keys())
 
-/** Lowercased words of a normalized source text, punctuation dropped. */
+/**
+ * Lowercased tokens of a normalized source text.
+ *
+ * Words keep internal `_ - / .` so identifiers (`P_Key`, `C9-26`, `9.6.1.5`) and
+ * decimals (`1.5`) stay one token. Operator and sign characters are kept as
+ * their own tokens — dropping them as "punctuation" made `< 5` / `> 5`, `-1` /
+ * `+1` and `10` / `10%` look identical to the guard below.
+ */
 export function fuzzyTokens(text) {
-  return normalizeForTm(text).toLowerCase().match(/[a-z0-9]+(?:[-_/][a-z0-9]+)*/g) || []
+  return normalizeForTm(text).toLowerCase().match(/[a-z0-9]+(?:[._\/-][a-z0-9]+)*|[<>≤≥=≠±+%×÷*\/^~≈¬&|!−-]/g) || []
 }
 
 /** Character-bigram counts of a token list joined with single spaces. */
@@ -120,23 +164,20 @@ export function fuzzySimilarity(leftTokens, rightTokens, leftGrams, rightGrams) 
 }
 
 /**
- * Whether two token lists differ only in `TM_FUZZY_SAFE_WORDS` (and punctuation,
- * which is already gone). Both lists must have the same non-safe tokens in the
- * same order; a reordering of content words is rejected too, since LCS leaves the
- * moved words as differences.
+ * Whether two token lists are identical up to articles `a`/`an`/`the` in the same
+ * positions. Lengths must match exactly and every position must agree after
+ * mapping articles to a placeholder — so reordering, insertion, deletion, a
+ * changed symbol (`<` vs `>`), sign, unit, number or word all fail the guard.
  */
 export function fuzzyGuard(sourceTokens, memoryTokens) {
   if (!Array.isArray(sourceTokens) || !Array.isArray(memoryTokens)) return false
   if (sourceTokens.length === 0 || memoryTokens.length === 0) return false
-  if (Math.abs(sourceTokens.length - memoryTokens.length) > 4) return false
-  const left = sourceTokens.filter(token => !TM_FUZZY_SAFE_WORDS.has(token))
-  const right = memoryTokens.filter(token => !TM_FUZZY_SAFE_WORDS.has(token))
-  if (left.length !== right.length) return false
-  for (let index = 0; index < left.length; index += 1) {
-    if (left[index] !== right[index]) return false
+  if (sourceTokens.length !== memoryTokens.length) return false
+  for (let index = 0; index < sourceTokens.length; index += 1) {
+    const left = TM_FUZZY_EQUIVALENT.get(sourceTokens[index]) || sourceTokens[index]
+    const right = TM_FUZZY_EQUIVALENT.get(memoryTokens[index]) || memoryTokens[index]
+    if (left !== right) return false
   }
-  // Safe words can still change meaning when turned into a negation ("which" is
-  // fine, but an inserted/removed "not" is not in the safe set by construction).
   return true
 }
 
@@ -391,6 +432,8 @@ export class TranslateService {
     this.backgroundJobs = new Map()
     /** `lang` -> { entries: Map<key, entry>, path, fuzzy: [] } for the cross-document memory. */
     this.tmStores = new Map()
+    /** `lang` -> counter bumped when memory rows are invalidated mid-run. */
+    this.tmEpoch = new Map()
     /** Cross-document translation memory root (`<root>/<lang>.jsonl`). */
     this.tmRoot = typeof config.tmRoot === 'string' && config.tmRoot.trim() !== ''
       ? config.tmRoot
@@ -718,6 +761,10 @@ export class TranslateService {
     // bad translation straight back (its term check would reject it, but removing
     // it is cheaper and leaves no stale row behind).
     await this.tmForget(lang, `${model.provider}/${model.model}`, blocks.map(block => block.text))
+    // Bump the epoch so a job that was already running when the rows were
+    // invalidated does not write the old translations back into the memory from
+    // its `backfill` / `remembered` lists at the end of its run.
+    this.tmEpoch.set(lang, (this.tmEpoch.get(lang) || 0) + 1)
     return removed
   }
 
@@ -776,6 +823,8 @@ export class TranslateService {
     const glossary = await this.glossary(cacheDir)
     const translations = {}
     const pending = []
+    /** TM invalidation epoch at the start of this run (see `invalidate`). */
+    const tmEpochAtStart = this.tmEpoch.get(lang) || 0
     /** `[{ text, translation }]` to add to the memory once this run finishes. */
     const remembered = []
     const backfill = []
@@ -818,7 +867,7 @@ export class TranslateService {
       }
       pending.push({ block, key })
     }
-    await this.tmRemember(lang, modelName, [...backfill, ...learned])
+    if ((this.tmEpoch.get(lang) || 0) === tmEpochAtStart) await this.tmRemember(lang, modelName, [...backfill, ...learned])
     const failed = []
     let done = blocks.length - pending.length
     if (onProgress) onProgress({ done, total: blocks.length })
@@ -838,20 +887,26 @@ export class TranslateService {
         const group = groups[index]
         let results = new Map()
         try {
-          results = await this.translateBatch(group, lang, options.langName || 'Simplified Chinese', model, { signal, sessionId: options.sessionId, cacheDir: cacheDir })
+          results = await this.translateBatch(group, lang, options.langName || languageNameOf(lang), model, { signal, sessionId: options.sessionId, cacheDir: cacheDir })
         } catch (error) {
           if (signal && signal.aborted) throw error
           for (const block of group) failed.push({ id: block.id, error: String(error && error.message ? error.message : error) })
           continue
         }
+        // The model call may resolve after the job was aborted (a window job
+        // superseded this one, or the row was invalidated for a retry). Do not
+        // persist results nobody is waiting for: they could overwrite a newer
+        // translation written by the retry job.
+        if (signal && signal.aborted) throw Object.assign(new Error('translation aborted'), { name: 'AbortError' })
         for (const block of group) {
           const item = groupItems.get(block.id)
           const text = results.get(block.id)
           if (text === undefined) {
             // One retry, alone: usually a JSON alignment slip in a long batch.
             try {
-              const single = await this.translateBatch([block], lang, options.langName || 'Simplified Chinese', model, { signal, sessionId: options.sessionId, cacheDir: cacheDir })
+              const single = await this.translateBatch([block], lang, options.langName || languageNameOf(lang), model, { signal, sessionId: options.sessionId, cacheDir: cacheDir })
               const value = single.get(block.id)
+              if (signal && signal.aborted) throw Object.assign(new Error('translation aborted'), { name: 'AbortError' })
               if (value !== undefined) {
                 translations[block.id] = value
                 remembered.push({ text: block.text, translation: value })
@@ -875,7 +930,7 @@ export class TranslateService {
       }
     }
     await Promise.all(Array.from({ length: Math.min(CONCURRENCY, Math.max(1, groups.length)) }, worker))
-    await this.tmRemember(lang, modelName, remembered)
+    if ((this.tmEpoch.get(lang) || 0) === tmEpochAtStart) await this.tmRemember(lang, modelName, remembered)
     return { translations, missing: pending.map(item => item.block.id).filter(id => translations[id] === undefined && !failed.some(f => f.id === id)), failed, reused, fuzzy }
   }
 
@@ -909,8 +964,8 @@ export class TranslateService {
       provider: model.provider,
       model: model.model,
       ...(this.config.translateReasoningEffort ? { reasoningEffort: this.config.translateReasoningEffort } : {}),
-      system: systemPrompt('Simplified Chinese', glossary) + '\n6. Output plain text only for this request (no JSON).',
-      messages: [{ role: 'user', content: [{ type: 'text', text: `Translate to Simplified Chinese:\n\n${text}` }] }],
+      system: systemPrompt(languageNameOf(lang), glossary) + '\n6. Output plain text only for this request (no JSON).',
+      messages: [{ role: 'user', content: [{ type: 'text', text: `Translate to ${languageNameOf(lang)}:\n\n${text}` }] }],
       temperature: 0.1,
       maxTokens: Math.min(4096, 300 + Math.ceil(text.length * 2)),
       signal,
@@ -948,17 +1003,42 @@ export class TranslateService {
     const current = this.jobs.get(key)
     if (mode === 'window') {
       if (current !== undefined && current.state === 'running') {
-        // The same window is already being translated: reuse it.
-        if (current.mode !== 'full' && current.covers(options.blocks)) return current
-        if (current.mode === 'full') this.parkBackground(key, current)
-        else {
-          // A newer window supersedes the old one. Finished groups are already
-          // persisted; only in-flight groups are retried by the new job.
-          current.abort.abort()
-          current.state = 'aborted'
+        // The same window is already being translated: reuse it. A `retry`
+        // request (term-miss re-translation) must never reuse a running job: that
+        // job already passed the invalidated blocks and would not translate them
+        // again, leaving the retry silently swallowed.
+        if (current.mode !== 'full' && current.covers(options.blocks) && options.retry !== true) return current
+        if (current.mode === 'full') {
+          this.parkBackground(key, current)
+          try {
+            return this.startWindowJob(key, options)
+          } catch (error) {
+            // The window job could not be created (e.g. no translation model is
+            // configured): hand the slot back so the parked whole-book job does
+            // not sit paused forever.
+            this.resumeBackground(key, current)
+            throw error
+          }
         }
+        // A newer window supersedes the old one. Finished groups are already
+        // persisted; only in-flight groups are retried by the new job.
+        current.abort.abort()
+        current.state = 'aborted'
       }
       return this.startWindowJob(key, options)
+    }
+    // A whole-book job may be in the foreground (`jobs`) or parked behind a window
+    // job (`backgroundJobs`). There is at most ONE per document: a second full
+    // request must return the existing one, never overwrite it (overwriting would
+    // orphan the parked job, still awaiting `wake`, that `stop()` could not reach).
+    const background = this.backgroundJobs.get(key)
+    if (background !== undefined && background.state === 'running') {
+      const foreground = this.jobs.get(key)
+      if (foreground !== background && (foreground === undefined || foreground.state !== 'running')) {
+        this.jobs.set(key, background)
+        this.resumeBackground(key, background)
+      }
+      return background
     }
     if (current !== undefined && current.state === 'running' && current.mode === 'full') return current
     return this.startFullJob(key, options, current !== undefined && current.state === 'running')

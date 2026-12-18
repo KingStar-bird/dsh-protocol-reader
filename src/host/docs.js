@@ -10,7 +10,7 @@
  * for DOCX), so every feature above this layer is format-agnostic.
  */
 import { spawn } from 'node:child_process'
-import { mkdir, readFile, readdir, rename, stat, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
 import { basename, dirname, extname, join } from 'node:path'
 
@@ -180,7 +180,17 @@ export class DocService {
 
     const cached = await ensureCacheDir(cacheDirOf(resolved.resolvedPath, this.cacheRoot), resolved.resolvedPath)
     const doc = await readDocJson(cached.dir)
-    if (doc !== undefined && doc.bytes === fileStat.size) {
+    // Size alone missed a same-size replacement; newer models record the source
+    // mtime too, so a changed document is rebuilt instead of serving the old model.
+    // A DOCX model cached before `mtimeMs` existed is rebuilt once: the old DOCX
+    // paginator duplicated every block on every page, and treating a missing
+    // timestamp as "unchanged" would keep serving that broken model. A legacy PDF
+    // cache is kept: PDF extraction did not change and rebuilding the 1,981-page IB
+    // model on upgrade would cost users time for no gain.
+    const sameSize = doc !== undefined && doc.bytes === fileStat.size
+    const sameMtime = doc !== undefined && doc.mtimeMs !== undefined && Math.abs(Number(doc.mtimeMs) - fileStat.mtimeMs) < 5
+    const legacy = doc !== undefined && doc.mtimeMs === undefined
+    if (sameSize && (sameMtime || (legacy && !office))) {
       return { ok: true, status: 'ready', resolved, cache: cached, doc: this.summarize(doc, cached), converted: doc.convertedFrom !== undefined }
     }
     if (office) {
@@ -188,7 +198,7 @@ export class DocService {
       // bundled converter is unusable on some machines (it dies with an access
       // violation), and a self-contained layout keeps the text layer and the page
       // image in exact agreement by construction.
-      const build = this.buildFor(cached.dir, resolved.resolvedPath, undefined, ext)
+      const build = await this.buildFor(cached.dir, resolved.resolvedPath, undefined, ext)
       return {
         ok: true,
         status: build.error ? 'failed' : build.state === 'building' ? 'building' : 'ready',
@@ -200,7 +210,7 @@ export class DocService {
         doc: build.state === 'done' ? this.summarize(build.doc, cached) : undefined,
       }
     }
-    const build = this.buildFor(cached.dir, resolved.resolvedPath)
+    const build = await this.buildFor(cached.dir, resolved.resolvedPath)
     return {
       ok: true,
       status: build.error ? 'failed' : build.state === 'building' ? 'building' : 'ready',
@@ -528,9 +538,19 @@ export class DocService {
       try {
         await rename(temporary, outPath)
       } catch (error) {
-        // A rename failure must not leave the temp file behind.
-        await writeFile(outPath, content, 'utf8').catch(() => undefined)
-        throw error
+        // Rename can fail on a file the user has open (e.g. a viewer holding the
+        // previous export). Fall back to an in-place write; if that also fails,
+        // report the original error. Either way the temp file is removed, and a
+        // successful fallback is reported as success instead of "write-failed".
+        let recovered = false
+        try {
+          await writeFile(outPath, content, 'utf8')
+          recovered = true
+        } catch {
+          recovered = false
+        }
+        await rm(temporary, { force: true }).catch(() => undefined)
+        if (!recovered) throw error
       }
     } catch (error) {
       return { ok: false, code: 'write-failed', message: String(error && error.message ? error.message : error) }
@@ -552,16 +572,30 @@ export class DocService {
    * @param ext - source extension, which selects the builder (`.docx`/`.doc` use the DOCX layout engine).
    * @returns the live job record.
    */
-  buildFor(cacheDir, pdfPath, meta, ext = '.pdf') {
+  async buildFor(cacheDir, pdfPath, meta, ext = '.pdf') {
     const existing = this.builds.get(cacheDir)
-    if (existing !== undefined) return existing
+    // Only an in-flight build is joined. Terminal records used to stay in the map
+    // forever: a failed build was never retried, and after a finished build a
+    // changed document kept returning the old record (old pages) until restart.
+    if (existing !== undefined && existing.state === 'building') return existing
     const record = { state: 'building', progress: { page: 0, pages: 0 }, error: undefined, doc: undefined, startedAt: Date.now() }
     this.builds.set(cacheDir, record)
+    // A rebuild replaces every derived artifact. Old page files beyond the new
+    // page count, old rendered PNGs and the old word index would otherwise be
+    // served alongside the new model. User data (annotations, terms, translation
+    // cache) is deliberately left alone.
+    this.wordTexts.delete(cacheDir)
+    this.refIndexes.delete(cacheDir)
+    this.renderScripts.delete(cacheDir)
+    try { await this.renderPool.drop(cacheDir) } catch { /* nothing to stop */ }
+    for (const directory of ['pages', 'pages_clean', 'pages_raw', 'img', 'search']) {
+      try { await rm(join(cacheDir, directory), { recursive: true, force: true }) } catch { /* absent on a first build */ }
+    }
     const office = OFFICE_EXT.has(String(ext || '').toLowerCase())
     const { result } = runPythonEvents({
       python: this.python,
       script: office ? this.docxScript : this.script,
-      args: ['build', pdfPath, '--cache', cacheDir],
+      args: ['build', pdfPath, '--cache', cacheDir, '--force'],
       onEvent: (event) => {
         if (event.event === 'progress') record.progress = { page: event.page, pages: event.pages, words: event.words, blocks: event.blocks }
         else if (event.event === 'analyzed') record.progress = { ...record.progress, pages: event.pages, analyzed: true, bodyFontSize: event.bodyFontSize }
@@ -585,10 +619,14 @@ export class DocService {
       record.doc = built
       record.state = 'done'
       record.progress = { ...record.progress, page: record.doc?.pages ?? record.progress.pages, pages: record.doc?.pages ?? record.progress.pages }
+      if (this.builds.get(cacheDir) === record) this.builds.delete(cacheDir)
       return settled
     }).catch((error) => {
       record.state = 'failed'
       record.error = String(error && error.message ? error.message : error)
+      // Drop the failed record too: the next open retries instead of replaying
+      // the old failure for the rest of the Host's lifetime.
+      if (this.builds.get(cacheDir) === record) this.builds.delete(cacheDir)
       throw error
     })
     // The rejection is observed by requesters; keep an unhandled-rejection guard.
@@ -679,7 +717,7 @@ export class DocService {
       this.renderQueues.set(key, queue)
     }
     const result = new Promise((resolve, reject) => {
-      queue.waiters.push({ resolve, reject })
+      queue.waiters.push({ resolve, reject, pages: wanted, images: {}, remaining: wanted.length })
     })
     for (const page of wanted) queue.pending.add(page)
     if (!queue.scheduled) {
@@ -698,12 +736,53 @@ export class DocService {
   async flushRenderQueue(key, cacheDir, bucket) {
     const queue = this.renderQueues.get(key)
     if (queue === undefined) return
+    // At most 24 pages per renderer call. Pages beyond the batch stay queued and
+    // their waiters stay pending for the next round. Results of each batch are
+    // accumulated per waiter, so a caller that asked for more than 24 pages (or
+    // whose pages straddle two batches) finally receives the union of its pages.
+    // The old code cleared all of `pending` and resolved every waiter with only
+    // the first batch's images: pages 25+ never rendered and the waiting
+    // `pageImage()` threw "render produced no image for page N".
     const pages = [...queue.pending].slice(0, 24)
-    const waiters = queue.waiters.splice(0)
-    queue.pending.clear()
+    const batch = new Set(pages)
+    for (const page of pages) queue.pending.delete(page)
     queue.scheduled = false
+    // Fold the batch's images into each waiter's accumulated result and hand back
+    // every waiter whose requested pages are now all available.
+    const collectReady = (images) => {
+      const done = []
+      const still = []
+      for (const waiter of queue.waiters) {
+        for (const page of waiter.pages) {
+          if (images[page] !== undefined && waiter.images[page] === undefined) {
+            waiter.images[page] = images[page]
+            waiter.remaining -= 1
+          }
+        }
+        if (waiter.remaining <= 0) done.push(waiter)
+        else still.push(waiter)
+      }
+      queue.waiters = still
+      return done
+    }
+    const scheduleNext = () => {
+      if (queue.pending.size === 0 || queue.scheduled) return
+      queue.scheduled = true
+      setTimeout(() => { void this.flushRenderQueue(key, cacheDir, bucket) }, 0)
+    }
+    // Waiters whose pages were in this failed batch are rejected; the rest stay
+    // queued for the next batch.
+    const failBatch = (error) => {
+      const still = []
+      for (const waiter of queue.waiters) {
+        if (waiter.pages.some(page => batch.has(page))) waiter.reject(error)
+        else still.push(waiter)
+      }
+      queue.waiters = still
+    }
     if (pages.length === 0) {
-      for (const waiter of waiters) waiter.resolve({})
+      for (const waiter of collectReady({})) waiter.resolve({})
+      scheduleNext()
       return
     }
     // Answer what is already on disk in-process: spawning Python just to learn
@@ -724,7 +803,8 @@ export class DocService {
       missing.push(page)
     }
     if (missing.length === 0) {
-      for (const waiter of waiters) waiter.resolve(images)
+      for (const waiter of collectReady(images)) waiter.resolve(waiter.images)
+      scheduleNext()
       return
     }
     // Preferred path: the persistent renderer, which already holds this document
@@ -733,7 +813,8 @@ export class DocService {
     try {
       const rendered = await this.renderPool.render(cacheDir, missing, bucket)
       for (const [page, image] of Object.entries(rendered)) images[page] = image
-      for (const waiter of waiters) waiter.resolve(images)
+      for (const waiter of collectReady(images)) waiter.resolve(waiter.images)
+      scheduleNext()
       return
     } catch {
       // Fall through to the one-shot process. A broken or absent persistent
@@ -751,10 +832,11 @@ export class DocService {
         if (event.event !== 'image') continue
         images[event.page] = { path: event.path, dpi: bucket, bytes: event.bytes }
       }
-      for (const waiter of waiters) waiter.resolve(images)
+      for (const waiter of collectReady(images)) waiter.resolve(waiter.images)
     } catch (error) {
-      for (const waiter of waiters) waiter.reject(error)
+      failBatch(error)
     }
+    scheduleNext()
   }
 
   /**

@@ -196,6 +196,81 @@ export async function runTranslationJobs(suite) {
       suite.ok('no job remains running', service.statusOf(cacheDir, 'zh').state === 'aborted', JSON.stringify(service.statusOf(cacheDir, 'zh')))
       suite.ok('stopping again is a no-op', service.stop(cacheDir, 'zh') === false)
     }
+    suite.group('an explicit retry is not swallowed by a running window job')
+    {
+      const { service, calls } = makeService(180, 'retry')
+      const cacheDir = join(work, 'doc-retry')
+      const all = makeBlocks(2)
+      const target = all[0]
+      const first = await service.startJob({ cacheDir, lang: 'zh', blocks: all, mode: 'window' })
+      await sleep(30)
+      // What the term-miss retry route does: forget the row(s), then startJob.
+      const removed = await service.invalidate(cacheDir, 'zh', [target])
+      const retry = await service.startJob({ cacheDir, lang: 'zh', blocks: [target], mode: 'window', retry: true })
+      suite.ok('the retry is not answered by reusing the covering job', retry !== first && retry.state === 'running', `same=${retry === first}`)
+      suite.ok('the invalidation bumped the translation-memory epoch', (service.tmEpoch.get('zh') || 0) === 1)
+      await first.finished
+      await retry.finished
+      suite.ok('the superseded job reports aborted', first.state === 'aborted', String(first.state))
+      suite.ok('the retry job runs and completes', retry.state === 'done' && retry.done === 1 && retry.failed === 0, JSON.stringify({ state: retry.state, done: retry.done, failed: retry.failed, removed }))
+      suite.ok('the model was asked again for the retried block', calls.some(call => !call.aborted && call.ids.includes(target.id) && call.ids.length === 1), calls.map(call => `${call.ids.length}${call.aborted ? 'x' : ''}`).join(','))
+      const store = await service.store(cacheDir, 'zh')
+      const entry = [...store.entries.values()].find(row => row.id === target.id)
+      suite.ok('the cache holds the retried translation', entry !== undefined && entry.text === '译:' + target.text, JSON.stringify(entry && entry.text))
+      // A normal (non-retry) request still joins a covering window job.
+      const joinedBase = await service.startJob({ cacheDir, lang: 'zh', blocks: all.slice(1, 3), mode: 'window' })
+      const joined = await service.startJob({ cacheDir, lang: 'zh', blocks: [all[1]], mode: 'window' })
+      suite.ok('a plain window request still reuses the running covering job', joined === joinedBase)
+      await joinedBase.finished
+    }
+
+    suite.group('a second whole-book request reuses the parked job')
+    {
+      const { service, calls } = makeService(80, 'refull')
+      const cacheDir = join(work, 'doc-refull')
+      const all = makeBlocks(12)
+      const fullJob = await service.startJob({ cacheDir, lang: 'zh', blocks: all, mode: 'full' })
+      await sleep(30)
+      const windowBlocks = all.filter(block => block.page >= 11 && block.page <= 12)
+      const windowJob = await service.startJob({ cacheDir, lang: 'zh', blocks: windowBlocks, mode: 'window' })
+      suite.ok('the whole-book job is parked behind the window', fullJob.paused === true && fullJob.state === 'running' && service.statusOf(cacheDir, 'zh').mode === 'window')
+      const again = await service.startJob({ cacheDir, lang: 'zh', blocks: all, mode: 'full' })
+      suite.ok('a new whole-book request returns the parked job instead of replacing it', again === fullJob, `same=${again === fullJob}, background=${service.backgroundJobs.size}`)
+      suite.ok('only one whole-book job is tracked', service.backgroundJobs.size === 1 && service.backgroundJobs.get(`${cacheDir}|zh`) === fullJob)
+      await windowJob.finished
+      suite.ok('the window finishes first', windowJob.state === 'done' && windowJob.done === windowBlocks.length)
+      suite.ok('the parked job is still the one resumed after the window', service.statusOf(cacheDir, 'zh').mode === 'full' && service.statusOf(cacheDir, 'zh').state === 'running')
+      await fullJob.finished
+      suite.ok('the original whole-book job resumes and completes', fullJob.state === 'done' && fullJob.done === all.length, JSON.stringify({ state: fullJob.state, done: fullJob.done, total: fullJob.total }))
+      suite.ok('no job is left running in the background', service.backgroundJobs.size === 0)
+      suite.ok('the window work was still requested', calls.some(call => call.ids.includes('p0011b0') && !call.aborted), `${calls.length} call(s)`)
+      // A finished full job can be started again later (it is no longer tracked).
+      const later = await service.startJob({ cacheDir, lang: 'zh', blocks: all, mode: 'full' })
+      await later.finished
+      suite.ok('a finished whole-book job does not block a later one', later !== fullJob && later.state === 'done' && later.done === all.length)
+    }
+
+    suite.group('a window that cannot be created hands the slot back')
+    {
+      const { service } = makeService(60, 'throw')
+      const cacheDir = join(work, 'doc-throw')
+      const all = makeBlocks(6)
+      const fullJob = await service.startJob({ cacheDir, lang: 'zh', blocks: all, mode: 'full' })
+      await sleep(20)
+      const saved = service.config
+      service.config = { ...saved, translateModel: undefined }
+      let failure
+      try {
+        await service.startJob({ cacheDir, lang: 'zh', blocks: all.filter(block => block.page === 6), mode: 'window' })
+      } catch (error) {
+        failure = error
+      }
+      service.config = saved
+      suite.ok('the window request fails with a clear error', failure !== undefined && /no translation model/i.test(String(failure.message || failure)), String(failure && failure.message))
+      suite.ok('the whole-book job is unparked and still owns the slot', fullJob.paused === false && fullJob.state === 'running' && service.statusOf(cacheDir, 'zh').mode === 'full' && service.statusOf(cacheDir, 'zh').state === 'running', JSON.stringify({ paused: fullJob.paused, state: fullJob.state, fg: service.statusOf(cacheDir, 'zh').mode }))
+      await fullJob.finished
+      suite.ok('the whole-book job completes instead of hanging', fullJob.state === 'done' && fullJob.done === all.length, JSON.stringify({ state: fullJob.state, done: fullJob.done }))
+    }
   } finally {
     rmSync(work, { recursive: true, force: true })
   }

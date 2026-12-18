@@ -559,6 +559,7 @@ def build(pdf_path: Path, cache: Path, force: bool, max_pages: int | None) -> in
         "path": str(pdf_path),
         "fileName": pdf_path.name,
         "bytes": pdf_path.stat().st_size,
+        "mtimeMs": int(pdf_path.stat().st_mtime * 1000),
         "pages": pages,
         "pageSizes": page_sizes,
         "outline": outline,
